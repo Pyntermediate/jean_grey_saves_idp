@@ -127,7 +127,7 @@ class _RealPeersScreenState extends State<RealPeersScreen> with AutomaticKeepAli
         child: Column(
           children: [
             Container(
-              height: 48,
+              height: 50,
               padding: const EdgeInsets.symmetric(horizontal: 18),
               alignment: Alignment.centerLeft,
               child: Row(
@@ -136,9 +136,10 @@ class _RealPeersScreenState extends State<RealPeersScreen> with AutomaticKeepAli
                 children: [
                   Text(
                     'Nearby Devices',
-                    style: GoogleFonts.outfit(
-                      fontSize: 22,
-                      fontWeight: FontWeight.bold,
+                    style: ThemeManager.displayHeadingStyle(
+                      fontSize: 24,
+                      fontWeight: FontWeight.w700,
+                      letterSpacing: 0.45,
                       color: theme.colorScheme.onSurface,
                     ),
                   ),
@@ -156,7 +157,7 @@ class _RealPeersScreenState extends State<RealPeersScreen> with AutomaticKeepAli
                               actions: [
                                 TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
                                 FilledButton(
-                                  style: FilledButton.styleFrom(backgroundColor: ThemeManager.accentRed),
+                                  style: FilledButton.styleFrom(backgroundColor: ThemeManager.mutedRed(isDark)),
                                   onPressed: () => Navigator.pop(ctx, true),
                                   child: const Text('Clear'),
                                 ),
@@ -258,28 +259,34 @@ class _RealPeersScreenState extends State<RealPeersScreen> with AutomaticKeepAli
                                 width: 42,
                                 height: 42,
                                 decoration: BoxDecoration(
-                                  color: isDark ? const Color(0xFF142338) : theme.colorScheme.surface,
+                                  color: isDark
+                                      ? (ThemeManager.instance.isAmbientMode
+                                          ? const Color(0xFF142338)
+                                          : ThemeManager.darkSurfaceAlt)
+                                      : theme.colorScheme.surface,
                                   shape: BoxShape.circle,
                                   border: Border.all(
                                     color: isOffline
                                         ? (isDark ? Colors.white24 : Colors.black26)
-                                        : (isDark ? ThemeManager.accentCyan : ThemeManager.accentBlue), 
+                                        : (isDark ? ThemeManager.darkAccent().withValues(alpha: 0.65) : ThemeManager.accentBlue),
                                     width: 1.5,
                                   ),
-                                  boxShadow: isOffline || !isDark ? null : [
-                                    BoxShadow(
-                                      color: ThemeManager.accentCyan.withValues(alpha: 0.25),
-                                      blurRadius: 8,
-                                      offset: const Offset(0, 1),
-                                    ),
-                                  ],
+                                  boxShadow: (isOffline || !isDark || !ThemeManager.instance.isAmbientMode)
+                                      ? null
+                                      : [
+                                          BoxShadow(
+                                            color: ThemeManager.accentCyan.withValues(alpha: 0.25),
+                                            blurRadius: 8,
+                                            offset: const Offset(0, 1),
+                                          ),
+                                        ],
                                 ),
                                 child: Icon(
-                                  isOffline ? Icons.signal_cellular_connected_no_internet_4_bar : Icons.smartphone, 
-                                  size: 20, 
+                                  isOffline ? Icons.signal_cellular_connected_no_internet_4_bar : Icons.smartphone,
+                                  size: 20,
                                   color: isOffline
                                       ? (isDark ? Colors.white24 : Colors.black26)
-                                      : (isDark ? ThemeManager.accentCyan : ThemeManager.accentBlue),
+                                      : (isDark ? ThemeManager.darkAccent() : ThemeManager.accentBlue),
                                 ),
                               ),
                               const SizedBox(width: 14),
@@ -297,43 +304,52 @@ class _RealPeersScreenState extends State<RealPeersScreen> with AutomaticKeepAli
                                     ),
                                     Text(
                                       signalText,
-                                      style: GoogleFonts.jetBrainsMono(
+                                      style: GoogleFonts.outfit(
                                         fontSize: 11,
                                         color: isOffline 
-                                            ? ThemeManager.accentRed 
+                                            ? ThemeManager.mutedRed(isDark) 
                                             : (isDark ? ThemeManager.darkTextMuted : ThemeManager.lightTextMuted),
                                       ),
                                     ),
                                     Text(
                                       'PHY: ${peer.phyMode.label}',
-                                      style: GoogleFonts.jetBrainsMono(
-                                        fontSize: 10, 
-                                        color: isOffline ? (isDark ? Colors.white38 : Colors.black38) : (isDark ? ThemeManager.accentCyan : ThemeManager.accentBlue), 
-                                        fontWeight: FontWeight.w600
+                                      style: GoogleFonts.outfit(
+                                        fontSize: 10,
+                                        color: isOffline
+                                            ? (isDark ? Colors.white38 : Colors.black38)
+                                            : (isDark ? ThemeManager.darkAccent() : ThemeManager.accentBlue),
+                                        fontWeight: FontWeight.w600,
                                       ),
                                     ),
                                   ],
                                 ),
                               ),
-                              if (!isOffline)
-                                Container(
-                                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                                  decoration: BoxDecoration(
-                                    color: ThemeManager.accentGreen.withValues(alpha: 0.15),
-                                    borderRadius: BorderRadius.circular(10),
-                                    border: Border.all(
-                                      color: ThemeManager.accentGreen.withValues(alpha: 0.35),
-                                    ),
-                                  ),
-                                  child: Text(
-                                    'IN MESH',
-                                    style: GoogleFonts.jetBrainsMono(
-                                      fontSize: 9,
-                                      fontWeight: FontWeight.bold,
-                                      color: ThemeManager.accentGreen,
-                                    ),
+                              Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                                decoration: BoxDecoration(
+                                  color: (isOffline
+                                          ? ThemeManager.mutedRed(isDark)
+                                          : (peer.isTwoWayReady ? const Color(0xFF34C759) : Colors.amber))
+                                      .withValues(alpha: 0.14),
+                                  borderRadius: BorderRadius.circular(10),
+                                  border: Border.all(
+                                    color: (isOffline
+                                            ? ThemeManager.mutedRed(isDark)
+                                            : (peer.isTwoWayReady ? const Color(0xFF34C759) : Colors.amber))
+                                        .withValues(alpha: 0.35),
                                   ),
                                 ),
+                                child: Text(
+                                  isOffline ? 'OFFLINE' : (peer.isTwoWayReady ? '2-WAY READY' : '1-WAY LINK'),
+                                  style: GoogleFonts.outfit(
+                                    fontSize: 9,
+                                    fontWeight: FontWeight.bold,
+                                    color: isOffline
+                                        ? ThemeManager.mutedRed(isDark)
+                                        : (peer.isTwoWayReady ? const Color(0xFF34C759) : Colors.amber),
+                                  ),
+                                ),
+                              ),
                               if (isUnknownPeer || isOffline)
                                 Padding(
                                   padding: const EdgeInsets.only(left: 4),

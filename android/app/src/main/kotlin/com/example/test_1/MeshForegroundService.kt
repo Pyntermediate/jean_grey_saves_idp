@@ -55,6 +55,8 @@ class MeshForegroundService : Service() {
     private val lastAckTimeMap = HashMap<Int, Long>()
     private var isHeartbeatActive = false
     private var heartbeatSeq = 1
+    var activeChatPeerHash = 0
+    var lastHeardPeerHash = 0
     private val random = java.util.Random()
 
     // Real-time nearby peers cache
@@ -70,6 +72,10 @@ class MeshForegroundService : Service() {
     // LRU cache for seen packet IDs (prevent infinite relay loops)
     private val seenPacketIds = LinkedHashSet<Int>()
     private val MAX_CACHE_SIZE = 1000
+    private val receivedFragmentIndices = HashMap<Int, MutableSet<Int>>()
+    private val relayedWholeMessages = LinkedHashSet<Int>()
+    private val relayFragmentCollector = HashMap<Int, java.util.TreeMap<Int, ByteArray>>()
+    private val relayFragmentTimers = HashMap<Int, Runnable>()
     private val lastSosNotificationTime = HashMap<Int, Long>()
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -308,9 +314,9 @@ class MeshForegroundService : Service() {
                     isNativeBroadcasting = false
                 }
 
-                // 2. Ensure presence beacon is active continuously in hardware (rolling seq every 15s to bypass duplicate filters)
+                // 2. Ensure presence beacon is active continuously in hardware (rolling seq every 2.5s to bypass duplicate filters)
                 if (!isNativeBroadcasting && !MainActivity.isAdvertisingCurrently) {
-                    if (!isHeartbeatAdvertising || (now - lastHeartbeatStartTime > 15000L)) {
+                    if (!isHeartbeatAdvertising || (now - lastHeartbeatStartTime > 2500L)) {
                         startPresenceHeartbeat(forceRefresh = true)
                     }
                 }
@@ -350,17 +356,22 @@ class MeshForegroundService : Service() {
 
     fun wakeUpAndRescan() {
         mainHandler.post {
+            ensureWakeLock()
+            refreshBluetooth()
             val now = System.currentTimeMillis()
-            if (now - lastRescanTime < 3000L && isScanning) {
-                // Prevent AOSP error 6 (SCAN_FAILED_SCANNING_TOO_FREQUENTLY)
+            if (isScanning && bluetoothAdapter?.isEnabled == true) {
+                // Keep continuous hardware scanning uninterrupted
                 ensureScanning()
-                return@post
+            } else {
+                lastRescanTime = now
+                if (now - lastScanStartTime >= 2000L || lastScanStartTime == 0L) {
+                    startHardwareScanning()
+                } else {
+                    safeRestartScan(200L)
+                }
             }
-            lastRescanTime = now
-            safeRestartScan(300L)
 
             if (!isNativeBroadcasting && !MainActivity.isAdvertisingCurrently) {
-                stopPresenceHeartbeatAdvertiser()
                 startPresenceHeartbeat(forceRefresh = true)
             }
         }
@@ -374,8 +385,15 @@ class MeshForegroundService : Service() {
         }
         override fun onStartFailure(errorCode: Int) {
             if (errorCode == AdvertiseCallback.ADVERTISE_FAILED_ALREADY_STARTED) {
-                isHeartbeatAdvertising = true
-                lastHeartbeatStartTime = System.currentTimeMillis()
+                try {
+                    bluetoothLeAdvertiser?.stopAdvertising(this)
+                } catch (e: Exception) {}
+                isHeartbeatAdvertising = false
+                mainHandler.postDelayed({
+                    if (!isNativeBroadcasting && !MainActivity.isAdvertisingCurrently) {
+                        startPresenceHeartbeat(forceRefresh = true)
+                    }
+                }, 80L)
                 return
             }
             isHeartbeatAdvertising = false
@@ -387,7 +405,7 @@ class MeshForegroundService : Service() {
                     if (!isHeartbeatAdvertising && !isNativeBroadcasting && !MainActivity.isAdvertisingCurrently) {
                         startPresenceHeartbeat(forceRefresh = true)
                     }
-                }, 300L)
+                }, 200L)
             }
         }
     }
@@ -412,7 +430,8 @@ class MeshForegroundService : Service() {
         val myHash = consistentHash(myPubKey) and 0xFFFF
         if (myHash == 0) return
 
-        val hbPacket = ByteArray(8)
+        val echoHash = if (activeChatPeerHash != 0) activeChatPeerHash else lastHeardPeerHash
+        val hbPacket = ByteArray(10)
         hbPacket[0] = 0x52.toByte() // Magic byte 1 (0x52)
         hbPacket[1] = 0x51.toByte() // Magic byte 2 (0x51)
         hbPacket[2] = 0x48.toByte() // 'H' = Presence Heartbeat
@@ -421,6 +440,8 @@ class MeshForegroundService : Service() {
         hbPacket[5] = (myHash and 0xFF).toByte()
         hbPacket[6] = (heartbeatSeq shr 8).toByte()
         hbPacket[7] = (heartbeatSeq and 0xFF).toByte()
+        hbPacket[8] = (echoHash shr 8).toByte()
+        hbPacket[9] = (echoHash and 0xFF).toByte()
         heartbeatSeq = (heartbeatSeq + 1) and 0xFFFF
         if (heartbeatSeq == 0) heartbeatSeq = 1
 
@@ -447,7 +468,7 @@ class MeshForegroundService : Service() {
                 } catch (e: Exception) {
                     isHeartbeatAdvertising = false
                 }
-            }, 60L)
+            }, 80L)
         } catch (e: Exception) {
             isHeartbeatAdvertising = false
         }
@@ -493,7 +514,12 @@ class MeshForegroundService : Service() {
         return consistentHash(myPubKey) and 0xFFFF
     }
 
-    private fun updateNearbyPeerSignal(senderHash: Int, rssi: Int, deviceAddress: String) {
+    private fun updateNearbyPeerSignal(
+        senderHash: Int,
+        rssi: Int,
+        deviceAddress: String,
+        isCodedPhy: Boolean = false
+    ) {
         if (senderHash == 0) return
         val myHash = getMyHash()
         if (myHash != 0 && senderHash == myHash) return
@@ -507,6 +533,15 @@ class MeshForegroundService : Service() {
         peerObj.put("lastSeen", now)
         peerObj.put("deviceAddress", deviceAddress)
         peerObj.put("packetCount", peerObj.optInt("packetCount", 0) + 1)
+        if (isCodedPhy) {
+            peerObj.put("isCodedPhy", true)
+            peerObj.put("lastCodedSeen", now)
+        } else {
+            val prevCodedSeen = peerObj.optLong("lastCodedSeen", 0L)
+            if (prevCodedSeen == 0L || (now - prevCodedSeen) > 45000L) {
+                peerObj.put("isCodedPhy", false)
+            }
+        }
         nearbyPeersMap[senderHash] = peerObj
 
         // Persist to SharedPreferences periodically so Flutter cold-start immediately has peers
@@ -839,6 +874,7 @@ class MeshForegroundService : Service() {
 
     private var isStartingScan = false
     private var lastScanStartTime = 0L
+    private var forceLegacyScanOnly = false
 
     private fun startHardwareScanning() {
         ensureWakeLock()
@@ -865,7 +901,16 @@ class MeshForegroundService : Service() {
                 settingsBuilder.setNumOfMatches(ScanSettings.MATCH_NUM_MAX_ADVERTISEMENT)
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                settingsBuilder.setLegacy(true)
+                val canScanCoded = !forceLegacyScanOnly &&
+                    bluetoothAdapter?.isLeCodedPhySupported == true &&
+                    bluetoothAdapter?.isLeExtendedAdvertisingSupported == true
+                if (canScanCoded) {
+                    // False returns BOTH Bluetooth 4.2 legacy (1M) AND Bluetooth 5.0 Extended (LE Coded) frames
+                    settingsBuilder.setLegacy(false)
+                    settingsBuilder.setPhy(ScanSettings.PHY_LE_ALL_SUPPORTED)
+                } else {
+                    settingsBuilder.setLegacy(true)
+                }
             }
 
             val settings = settingsBuilder.build()
@@ -948,10 +993,20 @@ class MeshForegroundService : Service() {
             if (packetBytes == null || packetBytes.isEmpty()) return
 
             val finalBytes = packetBytes
+            val primaryPhy = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) result.primaryPhy else 1
+            val secondaryPhy = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) result.secondaryPhy else 0
+            val receivedOnCodedPhy = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                (primaryPhy == BluetoothDevice.PHY_LE_CODED || secondaryPhy == BluetoothDevice.PHY_LE_CODED)
 
             // 1. Direct in-memory dispatch to MainActivity if alive (avoids duplicate broadcast)
             if (MainActivity.activeInstance != null) {
-                MainActivity.activeInstance?.onPacketReceived(finalBytes, result.rssi, deviceAddress)
+                MainActivity.activeInstance?.onPacketReceived(
+                    finalBytes,
+                    result.rssi,
+                    deviceAddress,
+                    primaryPhy,
+                    secondaryPhy
+                )
             } else {
                 // 2. Explicit broadcast targeting our own package
                 val intent = Intent("com.example.test_1.BLE_PACKET_RECEIVED")
@@ -959,36 +1014,51 @@ class MeshForegroundService : Service() {
                 intent.putExtra("payload", finalBytes)
                 intent.putExtra("rssi", result.rssi)
                 intent.putExtra("deviceAddress", deviceAddress)
+                intent.putExtra("primaryPhy", primaryPhy)
+                intent.putExtra("secondaryPhy", secondaryPhy)
                 sendBroadcast(intent)
             }
 
-            // 2b. Track nearby peer signal in real-time across all packet formats
+            // 2b. Track DIRECT (0-hop) nearby peer signal in real-time across packet formats
             val myHash = getMyHash()
             if (finalBytes.size >= 8 && finalBytes[0] == 0x52.toByte() && finalBytes[1] == 0x51.toByte()) {
                 val fByte = finalBytes[2].toInt() and 0xFF
                 var peerHash = 0
+                var isDirectZeroHop = false
                 when (fByte) {
-                    0x48 -> { // Presence Heartbeat
+                    0x48 -> { // Presence Heartbeat (strictly 1-hop / 0 relays)
                         peerHash = ((finalBytes[4].toInt() and 0xFF) shl 8) or (finalBytes[5].toInt() and 0xFF)
+                        isDirectZeroHop = true
                     }
-                    0x4D -> { // Single-Frame Mesh Chat
+                    0x4D -> { // Single-Frame Mesh Chat (initial TTL = 8 -> up to 7 relay hops)
                         if (finalBytes.size >= 12) {
                             peerHash = ((finalBytes[7].toInt() and 0xFF) shl 8) or (finalBytes[8].toInt() and 0xFF)
+                            isDirectZeroHop = (finalBytes[6].toInt() and 0xFF) >= 8
                         }
                     }
-                    0xFE -> { // Fragmented Mesh Chat
+                    0xFE -> { // Fragmented Mesh Chat (initial TTL = 8 in upper nibble)
                         if (finalBytes.size >= 12) {
                             peerHash = ((finalBytes[8].toInt() and 0xFF) shl 8) or (finalBytes[9].toInt() and 0xFF)
+                            val rawTtl = ((finalBytes[3].toInt() and 0xFF) ushr 4) and 0x0F
+                            isDirectZeroHop = (rawTtl == 0 || rawTtl >= 8)
                         }
                     }
-                    0x41 -> { // Dedicated Delivery ACK
+                    0x41 -> { // Dedicated Delivery ACK (initial TTL = 8 in lower nibble)
                         if (finalBytes.size >= 10) {
                             peerHash = ((finalBytes[6].toInt() and 0xFF) shl 8) or (finalBytes[7].toInt() and 0xFF)
+                            isDirectZeroHop = (finalBytes[3].toInt() and 0x0F) >= 8
                         }
                     }
-                    0x53 -> { // Emergency SOS
+                    0x4B -> { // Silent Public Key Exchange (17 bytes, initial TTL = 8)
+                        if (finalBytes.size >= 17) {
+                            peerHash = ((finalBytes[5].toInt() and 0xFF) shl 8) or (finalBytes[6].toInt() and 0xFF)
+                            isDirectZeroHop = (finalBytes[4].toInt() and 0xFF) >= 8
+                        }
+                    }
+                    0x53 -> { // Emergency SOS (initial TTL = 8 -> up to 7 relay hops)
                         if (finalBytes.size >= 20) {
                             peerHash = ((finalBytes[7].toInt() and 0xFF) shl 8) or (finalBytes[8].toInt() and 0xFF)
+                            isDirectZeroHop = (finalBytes[4].toInt() and 0xFF) >= 8
                         }
                     }
                     0, 1, 2, 3 -> {
@@ -997,15 +1067,26 @@ class MeshForegroundService : Service() {
                             val b7 = finalBytes[7].toInt() and 0xFF
                             val b8 = finalBytes[8].toInt() and 0xFF
                             peerHash = (b7 shl 8) or b8
+                            isDirectZeroHop = (finalBytes[4].toInt() and 0xFF) >= 8
                         } else if (finalBytes.size >= 24) {
                             val b17 = finalBytes[17].toInt() and 0xFF
                             val b18 = finalBytes[18].toInt() and 0xFF
                             peerHash = (b17 shl 8) or b18
+                            isDirectZeroHop = (finalBytes[14].toInt() and 0xFF) >= 8
                         }
                     }
                 }
-                if (peerHash != 0 && (myHash == 0 || peerHash != myHash)) {
-                    updateNearbyPeerSignal(peerHash, result.rssi, deviceAddress)
+                if (isDirectZeroHop && peerHash != 0 && (myHash == 0 || peerHash != myHash)) {
+                    val peerChanged = (lastHeardPeerHash != peerHash)
+                    lastHeardPeerHash = peerHash
+                    updateNearbyPeerSignal(peerHash, result.rssi, deviceAddress, receivedOnCodedPhy)
+                    // Instant Handshake: If we discovered a new peer or target changed,
+                    // immediately refresh our presence beacon to echo their hash right away!
+                    if (peerChanged && activeChatPeerHash == 0 && !isNativeBroadcasting && !MainActivity.isAdvertisingCurrently) {
+                        mainHandler.post {
+                            startPresenceHeartbeat(forceRefresh = true)
+                        }
+                    }
                 }
             }
 
@@ -1027,7 +1108,7 @@ class MeshForegroundService : Service() {
                     val fullPubKey = "PUB_KEY_$hexChars"
                     val peerHash = consistentHash(fullPubKey) and 0xFFFF
                     if (peerHash != 0 && (myHash == 0 || peerHash != myHash)) {
-                        updateNearbyPeerSignal(peerHash, result.rssi, deviceAddress)
+                        updateNearbyPeerSignal(peerHash, result.rssi, deviceAddress, receivedOnCodedPhy)
                     }
 
                     if (!MainActivity.isAppInForeground && (myHash == 0 || peerHash != myHash)) {
@@ -1037,7 +1118,7 @@ class MeshForegroundService : Service() {
                             isNew = seenPacketIds.add(packetIdHash)
                         }
                         if (isNew) {
-                            savePendingBackgroundPacket(finalBytes, result.rssi, deviceAddress)
+                            savePendingBackgroundPacket(finalBytes, result.rssi, deviceAddress, primaryPhy, secondaryPhy)
                             val nameBytes = finalBytes.copyOfRange(2, secondSep)
                             val peerName = String(nameBytes, Charsets.UTF_8).trim().ifEmpty { "Nearby Peer" }
                             showIncomingAlertNotification(
@@ -1051,49 +1132,82 @@ class MeshForegroundService : Service() {
                 }
             }
 
-            // 3. Background Message Processing & Blind Mule Relay
-            if (!MainActivity.isAppInForeground && finalBytes.size >= 8 && finalBytes[0] == 0x52.toByte() && finalBytes[1] == 0x51.toByte()) {
+            // 3. 24/7 Unified Multi-Hop Relay (Foreground + Background) & Background Message Processing
+            if (finalBytes.size >= 8 && finalBytes[0] == 0x52.toByte() && finalBytes[1] == 0x51.toByte()) {
                 val formatByte = finalBytes[2].toInt() and 0xFF
+                // Presence heartbeats (0x48) are strictly 1-hop link beacons; never relay or notify
+                if (formatByte == 0x48) return
+
+                var modeIndex = 0
                 var msgId = 0
                 var senderHash = 0
+                var recipientHash = 0
                 var ttl = 0
                 var ttlIndex = -1
+                var totalFragments = 0
+                var fragmentIndex = 0
+                var baseFragmentMsgId = 0
 
                 when (formatByte) {
                     0x4D -> { // Single-Frame Mesh Chat (size: 12..48 bytes)
                         if (finalBytes.size >= 12) {
+                            modeIndex = finalBytes[3].toInt() and 0x0F
                             msgId = ((finalBytes[4].toInt() and 0xFF) shl 8) or (finalBytes[5].toInt() and 0xFF)
                             ttl = finalBytes[6].toInt() and 0xFF
                             ttlIndex = 6
                             senderHash = ((finalBytes[7].toInt() and 0xFF) shl 8) or (finalBytes[8].toInt() and 0xFF)
+                            recipientHash = ((finalBytes[9].toInt() and 0xFF) shl 8) or (finalBytes[10].toInt() and 0xFF)
                         }
                     }
                     0xFE -> { // Fragmented Mesh Chat (size: 12..48 bytes)
                         if (finalBytes.size >= 12) {
-                            val baseMsgId = ((finalBytes[4].toInt() and 0xFF) shl 8) or (finalBytes[5].toInt() and 0xFF)
-                            val chunkIndex = finalBytes[7].toInt() and 0xFF
+                            val rawModeTtl = finalBytes[3].toInt() and 0xFF
+                            modeIndex = rawModeTtl and 0x0F
+                            val encodedTtl = (rawModeTtl ushr 4) and 0x0F
+                            ttl = if (encodedTtl > 0) encodedTtl else 8
+                            baseFragmentMsgId = ((finalBytes[4].toInt() and 0xFF) shl 8) or (finalBytes[5].toInt() and 0xFF)
+                            totalFragments = finalBytes[6].toInt() and 0xFF
+                            fragmentIndex = finalBytes[7].toInt() and 0xFF
                             senderHash = ((finalBytes[8].toInt() and 0xFF) shl 8) or (finalBytes[9].toInt() and 0xFF)
-                            msgId = (baseMsgId shl 8) or chunkIndex
-                            ttl = 3
+                            recipientHash = ((finalBytes[10].toInt() and 0xFF) shl 8) or (finalBytes[11].toInt() and 0xFF)
+                            msgId = (baseFragmentMsgId shl 8) or fragmentIndex
                         }
                     }
                     0x41 -> { // Dedicated Delivery ACK (size: 10 bytes)
                         if (finalBytes.size >= 10) {
-                            ttl = finalBytes[3].toInt() and 0xFF
+                            modeIndex = 1 // Unicast ACK
+                            ttl = finalBytes[3].toInt() and 0x0F
                             ttlIndex = 3
                             msgId = ((finalBytes[4].toInt() and 0xFF) shl 8) or (finalBytes[5].toInt() and 0xFF)
                             senderHash = ((finalBytes[6].toInt() and 0xFF) shl 8) or (finalBytes[7].toInt() and 0xFF)
+                            recipientHash = ((finalBytes[8].toInt() and 0xFF) shl 8) or (finalBytes[9].toInt() and 0xFF)
+                        }
+                    }
+                    0x4B -> { // Silent Public Key Handshake (size: 17 bytes)
+                        if (finalBytes.size >= 17) {
+                            modeIndex = 1 // Unicast key sync
+                            val subType = finalBytes[3].toInt() and 0xFF
+                            ttl = finalBytes[4].toInt() and 0xFF
+                            ttlIndex = 4
+                            senderHash = ((finalBytes[5].toInt() and 0xFF) shl 8) or (finalBytes[6].toInt() and 0xFF)
+                            recipientHash = ((finalBytes[7].toInt() and 0xFF) shl 8) or (finalBytes[8].toInt() and 0xFF)
+                            // Cache incoming peer's verified real public key immediately (even when screen is locked!)
+                            cacheIncomingKeyHandshake(senderHash, finalBytes.copyOfRange(9, 17))
+                            msgId = ((senderHash xor (subType shl 12)) and 0xFFFF)
                         }
                     }
                     0x53 -> { // Emergency SOS Frame (size: 20..48 bytes)
                         if (finalBytes.size >= 20) {
+                            modeIndex = finalBytes[3].toInt() and 0x0F
                             ttl = finalBytes[4].toInt() and 0xFF
                             ttlIndex = 4
                             msgId = ((finalBytes[5].toInt() and 0xFF) shl 8) or (finalBytes[6].toInt() and 0xFF)
                             senderHash = ((finalBytes[7].toInt() and 0xFF) shl 8) or (finalBytes[8].toInt() and 0xFF)
+                            recipientHash = ((finalBytes[9].toInt() and 0xFF) shl 8) or (finalBytes[10].toInt() and 0xFF)
                         }
                     }
                     0, 1, 2, 3 -> { // Emergency SOS or Full/Compact Packet
+                        modeIndex = formatByte
                         val isCompact = finalBytes.size >= 14 && (finalBytes[13].toInt() and 0xFF) == (finalBytes.size - 14)
                         if (isCompact) {
                             ttl = finalBytes[4].toInt() and 0xFF
@@ -1104,6 +1218,9 @@ class MeshForegroundService : Service() {
                             val b8 = finalBytes[8].toInt() and 0xFF
                             msgId = (b5 shl 8) or b6
                             senderHash = (b7 shl 8) or b8
+                            if (finalBytes.size >= 13) {
+                                recipientHash = ((finalBytes[11].toInt() and 0xFF) shl 8) or (finalBytes[12].toInt() and 0xFF)
+                            }
                         } else if (finalBytes.size >= 24) {
                             ttl = finalBytes[14].toInt() and 0xFF
                             ttlIndex = 14
@@ -1113,11 +1230,28 @@ class MeshForegroundService : Service() {
                             val b18 = finalBytes[18].toInt() and 0xFF
                             msgId = (b15 shl 8) or b16
                             senderHash = (b17 shl 8) or b18
+                            recipientHash = ((finalBytes[21].toInt() and 0xFF) shl 8) or (finalBytes[22].toInt() and 0xFF)
                         }
                     }
                 }
 
-                if (myHash != 0 && senderHash == myHash) return
+                if (senderHash == 0 || (myHash != 0 && senderHash == myHash)) return
+
+                val isUnicast = (modeIndex == 1 || formatByte == 0x41 || formatByte == 0x4B) && recipientHash != 0
+                val isIntendedForMe = if (isUnicast) (myHash != 0 && recipientHash == myHash) else true
+                // Relay broadcasts to everyone, and relay unicasts ONLY if we are NOT the final destination
+                val shouldRelayToOthers = !isUnicast || (myHash == 0 || recipientHash != myHash)
+                val observedForwardHops = if (ttl in 1..8) (8 - ttl) else 0
+
+                // For 0x4B Key Request addressed to us in background, always allow auto-reply (debounced inside sendNativeKeyReply)
+                if (formatByte == 0x4B && isIntendedForMe && !MainActivity.isAppInForeground && finalBytes.size >= 17) {
+                    val subType = finalBytes[3].toInt() and 0xFF
+                    savePendingBackgroundPacket(finalBytes, result.rssi, deviceAddress, primaryPhy, secondaryPhy)
+                    if (subType == 1) {
+                        sendNativeKeyReply(senderHash, receivedOnCodedPhy)
+                    }
+                    return
+                }
 
                 val packetIdHash = (formatByte shl 24) or (msgId shl 8) or (senderHash and 0xFF)
                 val isNewPacket: Boolean
@@ -1129,94 +1263,137 @@ class MeshForegroundService : Service() {
                     }
                 }
 
-                // If already seen, re-send Delivery ACK to confirm receipt to sender, but DO NOT re-save or alert!
+                // Track fragment completeness for 0xFE ONLY when intended for us
+                var allFragmentsReceived = true
+                if (formatByte == 0xFE && totalFragments > 0 && isIntendedForMe) {
+                    synchronized(receivedFragmentIndices) {
+                        val set = receivedFragmentIndices.getOrPut(baseFragmentMsgId) { HashSet() }
+                        set.add(fragmentIndex)
+                        allFragmentsReceived = set.size >= totalFragments
+                        if (receivedFragmentIndices.size > 100) {
+                            val oldestKey = receivedFragmentIndices.keys.firstOrNull()
+                            if (oldestKey != null && oldestKey != baseFragmentMsgId) {
+                                receivedFragmentIndices.remove(oldestKey)
+                            }
+                        }
+                    }
+                }
+
+                // If already seen: ONLY re-ACK if we are in background AND this packet is genuinely addressed to US!
                 if (!isNewPacket) {
-                    if (formatByte == 0x4D || formatByte == 0xFE || formatByte == 0x53) {
-                        val actualMsgId = if (formatByte == 0xFE) (msgId shr 8) else msgId
-                        sendNativeDeliveryAck(actualMsgId, senderHash)
+                    if (!MainActivity.isAppInForeground && isIntendedForMe) {
+                        if (formatByte == 0x4D || formatByte == 0x53) {
+                            sendNativeDeliveryAck(msgId, senderHash, observedForwardHops, receivedOnCodedPhy)
+                        } else if (formatByte == 0xFE && allFragmentsReceived) {
+                            sendNativeDeliveryAck(baseFragmentMsgId, senderHash, observedForwardHops, receivedOnCodedPhy)
+                        }
                     }
                     return
                 }
 
-                // Process New Packet
-                when (formatByte) {
-                    0x4D, 0xFE -> {
-                        val actualMsgId = if (formatByte == 0xFE) (msgId shr 8) else msgId
-                        savePendingBackgroundPacket(finalBytes, result.rssi, deviceAddress)
-                        sendNativeDeliveryAck(actualMsgId, senderHash)
-                        wakeScreenBriefly()
-                        val contactName = resolveContactName(senderHash)
-                        val isBroadcast = finalBytes.size > 3 && (finalBytes[3].toInt() and 0xFF) == 0
-                        val preview = if (formatByte == 0x4D && isBroadcast && finalBytes.size > 12) {
-                            val len = (finalBytes[11].toInt() and 0xFF).coerceAtMost(finalBytes.size - 12)
-                            try {
-                                String(finalBytes, 12, len, Charsets.UTF_8).trim()
-                            } catch (e: Exception) { "" }
-                        } else ""
-                        val bodyText = if (preview.isNotEmpty()) preview else "Tap to open Flare"
-                        showIncomingAlertNotification(
-                            if (isBroadcast) "Broadcast from $contactName" else "New message from $contactName",
-                            bodyText,
-                            false,
-                            10000 + (senderHash and 0x7FFF)
-                        )
-                    }
-                    0x41 -> {
-                        savePendingBackgroundPacket(finalBytes, result.rssi, deviceAddress)
-                    }
-                    0x53 -> {
-                        savePendingBackgroundPacket(finalBytes, result.rssi, deviceAddress)
-                        sendNativeDeliveryAck(msgId, senderHash)
-                        wakeScreenForEmergency()
-
-                        val now = System.currentTimeMillis()
-                        val lastTime = lastSosNotificationTime[senderHash] ?: 0L
-                        if (now - lastTime > 15000L) {
-                            lastSosNotificationTime[senderHash] = now
-
-                            var noteText = ""
-                            if (finalBytes.size > 21) {
-                                val noteLen = (finalBytes[20].toInt() and 0xFF).coerceAtMost(finalBytes.size - 21)
-                                if (noteLen > 0) {
-                                    noteText = String(finalBytes, 21, noteLen, Charsets.UTF_8).trim()
-                                }
+                // 3a. Background Persistence, Delivery ACK & System Alert (STRICTLY when app is backgrounded AND packet is for ME!)
+                if (!MainActivity.isAppInForeground && isIntendedForMe) {
+                    when (formatByte) {
+                        0x4D, 0xFE -> {
+                            val actualMsgId = if (formatByte == 0xFE) baseFragmentMsgId else msgId
+                            savePendingBackgroundPacket(finalBytes, result.rssi, deviceAddress, primaryPhy, secondaryPhy)
+                            if (formatByte == 0x4D || allFragmentsReceived) {
+                                sendNativeDeliveryAck(actualMsgId, senderHash, observedForwardHops, receivedOnCodedPhy)
                             }
-                            val lat = java.nio.ByteBuffer.wrap(finalBytes, 11, 4).float
-                            val lng = java.nio.ByteBuffer.wrap(finalBytes, 15, 4).float
-                            val locStr = String.format(java.util.Locale.US, "%.5f, %.5f", lat, lng)
-                            val bodyText = if (noteText.isNotEmpty()) "$noteText ($locStr)" else "Location: $locStr"
-                            val contactName = resolveContactName(senderHash)
+                            // For fragmented messages, only fire the notification once (on the final reassembled chunk or chunk 0)
+                            if (formatByte == 0x4D || allFragmentsReceived) {
+                                wakeScreenBriefly()
+                                val contactName = resolveContactName(senderHash)
+                                val isBroadcast = modeIndex == 3 || modeIndex == 0
+                                val preview = if (formatByte == 0x4D && isBroadcast && finalBytes.size > 12) {
+                                    val len = (finalBytes[11].toInt() and 0xFF).coerceAtMost(finalBytes.size - 12)
+                                    try {
+                                        String(finalBytes, 12, len, Charsets.UTF_8).trim()
+                                    } catch (e: Exception) { "" }
+                                } else ""
+                                val bodyText = if (preview.isNotEmpty()) preview else "Tap to open Flare"
+                                showIncomingAlertNotification(
+                                    if (isBroadcast) "Broadcast from $contactName" else "New message from $contactName",
+                                    bodyText,
+                                    false,
+                                    10000 + (senderHash and 0x7FFF)
+                                )
+                            }
+                        }
+                        0x41 -> {
+                            savePendingBackgroundPacket(finalBytes, result.rssi, deviceAddress, primaryPhy, secondaryPhy)
+                        }
+                        0x53 -> {
+                            savePendingBackgroundPacket(finalBytes, result.rssi, deviceAddress, primaryPhy, secondaryPhy)
+                            sendNativeDeliveryAck(msgId, senderHash, observedForwardHops, receivedOnCodedPhy)
+                            wakeScreenForEmergency()
 
+                            val now = System.currentTimeMillis()
+                            val lastTime = lastSosNotificationTime[senderHash] ?: 0L
+                            if (now - lastTime > 15000L) {
+                                lastSosNotificationTime[senderHash] = now
+
+                                var noteText = ""
+                                if (finalBytes.size > 21) {
+                                    val noteLen = (finalBytes[20].toInt() and 0xFF).coerceAtMost(finalBytes.size - 21)
+                                    if (noteLen > 0) {
+                                        noteText = String(finalBytes, 21, noteLen, Charsets.UTF_8).trim()
+                                    }
+                                }
+                                val lat = java.nio.ByteBuffer.wrap(finalBytes, 11, 4).float
+                                val lng = java.nio.ByteBuffer.wrap(finalBytes, 15, 4).float
+                                val locStr = String.format(java.util.Locale.US, "%.5f, %.5f", lat, lng)
+                                val bodyText = if (noteText.isNotEmpty()) "$noteText ($locStr)" else "Location: $locStr"
+                                val contactName = resolveContactName(senderHash)
+
+                                showIncomingAlertNotification(
+                                    "EMERGENCY SOS from $contactName",
+                                    bodyText,
+                                    true,
+                                    20000 + (senderHash and 0x7FFF)
+                                )
+                            }
+                        }
+                        0, 1, 2, 3 -> {
+                            savePendingBackgroundPacket(finalBytes, result.rssi, deviceAddress, primaryPhy, secondaryPhy)
+                            wakeScreenForEmergency()
+                            val contactName = resolveContactName(senderHash)
                             showIncomingAlertNotification(
-                                "EMERGENCY SOS from $contactName",
-                                bodyText,
+                                "EMERGENCY ALERT from $contactName",
+                                "Emergency beacon received",
                                 true,
                                 20000 + (senderHash and 0x7FFF)
                             )
                         }
                     }
-                    0, 1, 2, 3 -> {
-                        savePendingBackgroundPacket(finalBytes, result.rssi, deviceAddress)
-                        wakeScreenForEmergency()
-                        val contactName = resolveContactName(senderHash)
-                        showIncomingAlertNotification(
-                            "EMERGENCY ALERT from $contactName",
-                            "Emergency beacon received",
-                            true,
-                            20000 + (senderHash and 0x7FFF)
-                        )
-                    }
                 }
 
-                if (ttl > 1) {
+                // 3b. 24/7 Multi-Hop Hardware Relay (works seamlessly whether Flare is open in foreground OR locked in background!)
+                if (ttl > 1 && shouldRelayToOthers && !MainActivity.isAdvertisingCurrently) {
                     val prefs = applicationContext.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
                     val isMuleEnabled = prefs.getBoolean("flutter.is_mule_enabled", true)
                     if (isMuleEnabled) {
-                        val newBytes = finalBytes.clone()
-                        if (ttlIndex >= 0) {
-                            newBytes[ttlIndex] = (ttl - 1).toByte()
+                        if (formatByte == 0xFE && totalFragments > 0) {
+                            collectAndRelayFragmentBurst(
+                                senderHash = senderHash,
+                                baseMsgId = baseFragmentMsgId,
+                                totalFragments = totalFragments,
+                                fragmentIndex = fragmentIndex,
+                                modeIndex = modeIndex,
+                                newTtl = ttl - 1,
+                                rawChunk = finalBytes,
+                                useCodedPhy = receivedOnCodedPhy
+                            )
+                        } else {
+                            val newBytes = finalBytes.clone()
+                            if (formatByte == 0x41 && newBytes.size >= 4) {
+                                val upperHopsNibble = newBytes[3].toInt() and 0xF0
+                                newBytes[3] = (upperHopsNibble or ((ttl - 1) and 0x0F)).toByte()
+                            } else if (ttlIndex >= 0 && ttlIndex < newBytes.size) {
+                                newBytes[ttlIndex] = (ttl - 1).toByte()
+                            }
+                            relayPacket(newBytes, useCodedPhy = receivedOnCodedPhy)
                         }
-                        relayPacket(newBytes)
                     }
                 }
             }
@@ -1229,6 +1406,21 @@ class MeshForegroundService : Service() {
                 return
             }
             isScanning = false
+
+            if (!forceLegacyScanOnly &&
+                (errorCode == ScanCallback.SCAN_FAILED_FEATURE_UNSUPPORTED ||
+                    errorCode == ScanCallback.SCAN_FAILED_INTERNAL_ERROR)
+            ) {
+                forceLegacyScanOnly = true
+                lastScanStartTime = 0L
+                mainHandler.postDelayed({
+                    if (!isScanning) {
+                        refreshBluetooth()
+                        startHardwareScanning()
+                    }
+                }, 1000L)
+                return
+            }
 
             val retryDelay = if (errorCode == 6) { // SCAN_FAILED_SCANNING_TOO_FREQUENTLY
                 Log.w("MeshForegroundService", "Scan rate-limited by OS. Backing off for 31 seconds...")
@@ -1350,7 +1542,13 @@ class MeshForegroundService : Service() {
         }
     }
 
-    private fun savePendingBackgroundPacket(payload: ByteArray, rssi: Int, deviceAddress: String) {
+    private fun savePendingBackgroundPacket(
+        payload: ByteArray,
+        rssi: Int,
+        deviceAddress: String,
+        primaryPhy: Int = 1,
+        secondaryPhy: Int = 0
+    ) {
         try {
             val prefs = applicationContext.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
             val existingJson = prefs.getString("flutter.pending_background_packets", "[]") ?: "[]"
@@ -1359,6 +1557,8 @@ class MeshForegroundService : Service() {
             obj.put("payload", Base64.encodeToString(payload, Base64.NO_WRAP))
             obj.put("rssi", rssi)
             obj.put("deviceAddress", deviceAddress)
+            obj.put("primaryPhy", primaryPhy)
+            obj.put("secondaryPhy", secondaryPhy)
             obj.put("timestamp", System.currentTimeMillis())
             array.put(obj)
 
@@ -1386,7 +1586,61 @@ class MeshForegroundService : Service() {
         return 0x1fffffff and (hash + ((0x00003fff and hash) shl 15))
     }
 
-    private fun sendNativeDeliveryAck(msgId: Int, targetRecipientHash: Int) {
+    private fun cacheIncomingKeyHandshake(senderHash: Int, keyBytes: ByteArray) {
+        if (senderHash == 0 || keyBytes.size != 8) return
+        try {
+            val sb = StringBuilder(16)
+            for (b in keyBytes) {
+                sb.append(String.format("%02X", b))
+            }
+            val fullPubKey = "PUB_KEY_$sb"
+            if ((consistentHash(fullPubKey) and 0xFFFF) != (senderHash and 0xFFFF)) return
+            val prefs = applicationContext.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
+            prefs.edit().putString("flutter.unknown_pubkey_$senderHash", fullPubKey).apply()
+        } catch (_: Exception) {}
+    }
+
+    private fun sendNativeKeyReply(targetRecipientHash: Int, useCodedPhy: Boolean = false) {
+        if (targetRecipientHash == 0) return
+        val now = System.currentTimeMillis()
+        val replyKey = (0x4B shl 16) or (targetRecipientHash and 0xFFFF)
+        val lastSent = lastAckTimeMap[replyKey] ?: 0L
+        if (now - lastSent < 3000L) return
+        lastAckTimeMap[replyKey] = now
+
+        try {
+            val prefs = applicationContext.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
+            val myPubKey = prefs.getString("flutter.flare_my_pub_key", null)
+                ?: prefs.getString("flutter.resqmesh_my_pub_key", null) ?: return
+            val cleanHex = myPubKey.replace("PUB_KEY_", "").trim().uppercase()
+            if (cleanHex.length != 16) return
+            val myHash = consistentHash(myPubKey) and 0xFFFF
+            if (myHash == 0 || myHash == targetRecipientHash) return
+
+            val keyPacket = ByteArray(17)
+            keyPacket[0] = 0x52.toByte() // 'R'
+            keyPacket[1] = 0x51.toByte() // 'Q'
+            keyPacket[2] = 0x4B.toByte() // 'K' = Key Handshake
+            keyPacket[3] = 2.toByte()    // subType = 2 (Reply)
+            keyPacket[4] = 8.toByte()    // TTL = 8 (up to 7 relay hops)
+            keyPacket[5] = (myHash shr 8).toByte()
+            keyPacket[6] = (myHash and 0xFF).toByte()
+            keyPacket[7] = (targetRecipientHash shr 8).toByte()
+            keyPacket[8] = (targetRecipientHash and 0xFF).toByte()
+            for (i in 0 until 8) {
+                val byteVal = cleanHex.substring(i * 2, i * 2 + 2).toInt(16)
+                keyPacket[9 + i] = byteVal.toByte()
+            }
+            relayPacket(keyPacket, useCodedPhy = useCodedPhy)
+        } catch (_: Exception) {}
+    }
+
+    private fun sendNativeDeliveryAck(
+        msgId: Int,
+        targetRecipientHash: Int,
+        forwardHops: Int = 0,
+        useCodedPhy: Boolean = false
+    ) {
         if (targetRecipientHash == 0) return
         val now = System.currentTimeMillis()
         val ackKey = (msgId shl 16) or (targetRecipientHash and 0xFFFF)
@@ -1412,7 +1666,7 @@ class MeshForegroundService : Service() {
             ackPacket[0] = 0x52.toByte() // 'R'
             ackPacket[1] = 0x51.toByte() // 'Q'
             ackPacket[2] = 0x41.toByte() // 'A' = Delivery ACK
-            ackPacket[3] = 3.toByte()    // TTL = 3
+            ackPacket[3] = (((forwardHops.coerceIn(0, 15)) shl 4) or 8).toByte() // Upper nibble = forwardHops, lower = TTL(8)
             ackPacket[4] = (msgId shr 8).toByte()
             ackPacket[5] = (msgId and 0xFF).toByte()
             ackPacket[6] = (myHash shr 8).toByte()
@@ -1420,13 +1674,14 @@ class MeshForegroundService : Service() {
             ackPacket[8] = (targetRecipientHash shr 8).toByte()
             ackPacket[9] = (targetRecipientHash and 0xFF).toByte()
 
-            relayPacket(ackPacket)
+            relayPacket(ackPacket, useCodedPhy = useCodedPhy)
         } catch (e: Exception) {
             Log.e("MeshForegroundService", "Error sending native delivery ACK: ${e.message}")
         }
     }
 
     private var isRelayAdvertising = false
+    private var activeRelayAdvSetCallback: AdvertisingSetCallback? = null
     private val relayAdvertiseCallback = object : AdvertiseCallback() {
         override fun onStartSuccess(settingsInEffect: AdvertiseSettings?) {
             isRelayAdvertising = true
@@ -1441,7 +1696,15 @@ class MeshForegroundService : Service() {
         }
     }
 
-    private fun stopRelayAdvertiser() {
+    fun stopRelayAdvertiser() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            activeRelayAdvSetCallback?.let { cb ->
+                try {
+                    bluetoothLeAdvertiser?.stopAdvertisingSet(cb)
+                } catch (_: Exception) {}
+            }
+            activeRelayAdvSetCallback = null
+        }
         if (isRelayAdvertising) {
             try {
                 bluetoothLeAdvertiser?.stopAdvertising(relayAdvertiseCallback)
@@ -1451,10 +1714,156 @@ class MeshForegroundService : Service() {
         isNativeBroadcasting = false
     }
 
-    private fun relayPacket(payload: ByteArray) {
+    private fun collectAndRelayFragmentBurst(
+        senderHash: Int,
+        baseMsgId: Int,
+        totalFragments: Int,
+        fragmentIndex: Int,
+        modeIndex: Int,
+        newTtl: Int,
+        rawChunk: ByteArray,
+        useCodedPhy: Boolean = false
+    ) {
+        val fragRelayKey = (senderHash shl 16) or (baseMsgId and 0xFFFF)
+        synchronized(relayedWholeMessages) {
+            if (relayedWholeMessages.contains(fragRelayKey)) return
+        }
+
+        val decrementedChunk = rawChunk.clone()
+        decrementedChunk[3] = (((newTtl and 0x0F) shl 4) or (modeIndex and 0x0F)).toByte()
+
+        var readyChunks: List<ByteArray>? = null
+        synchronized(relayFragmentCollector) {
+            val map = relayFragmentCollector.getOrPut(fragRelayKey) { java.util.TreeMap() }
+            map[fragmentIndex] = decrementedChunk
+
+            relayFragmentTimers.remove(fragRelayKey)?.let { mainHandler.removeCallbacks(it) }
+
+            if (map.size >= totalFragments) {
+                readyChunks = ArrayList(map.values)
+                relayFragmentCollector.remove(fragRelayKey)
+            } else {
+                // Cleanup partial uncompleted fragment sets after 2500ms
+                val cleanupRunnable = Runnable {
+                    synchronized(relayFragmentCollector) {
+                        relayFragmentCollector.remove(fragRelayKey)
+                        relayFragmentTimers.remove(fragRelayKey)
+                    }
+                }
+                relayFragmentTimers[fragRelayKey] = cleanupRunnable
+                mainHandler.postDelayed(cleanupRunnable, 2500L)
+            }
+        }
+
+        val orderedChunks = readyChunks ?: return
+        synchronized(relayedWholeMessages) {
+            if (!relayedWholeMessages.add(fragRelayKey)) return
+            if (relayedWholeMessages.size > 300) {
+                val first = relayedWholeMessages.iterator().next()
+                relayedWholeMessages.remove(first)
+            }
+        }
+
+        // Wait 200ms for sender's active burst to settle, then transmit 2 full ordered cycles (130ms/chunk)
+        mainHandler.postDelayed({
+            if (MainActivity.isAdvertisingCurrently) return@postDelayed
+            refreshBluetooth()
+            val advertiser = bluetoothLeAdvertiser ?: return@postDelayed
+
+            val canUseCoded = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                useCodedPhy &&
+                bluetoothAdapter?.isLeCodedPhySupported == true &&
+                bluetoothAdapter?.isLeExtendedAdvertisingSupported == true
+            val stepDelayMs = if (canUseCoded) 220L else 130L
+            val totalSteps = orderedChunks.size * 2
+            val totalDurationMs = totalSteps * (stepDelayMs + 15L) + 400L
+            acquireTransientWakeLock(totalDurationMs + 1500L)
+
+            stopPresenceHeartbeatAdvertiser()
+            stopRelayAdvertiser()
+
+            isNativeBroadcasting = true
+            lastNativeBroadcastStartTime = System.currentTimeMillis()
+            nativeBroadcastTimeoutMs = totalDurationMs + 1000L
+
+            val legacySettings = AdvertiseSettings.Builder()
+                .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
+                .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_HIGH)
+                .setConnectable(false)
+                .setTimeout(0)
+                .build()
+
+            fun transmitStep(stepIndex: Int) {
+                if (!isNativeBroadcasting || MainActivity.isAdvertisingCurrently) {
+                    stopRelayAdvertiser()
+                    return
+                }
+                if (stepIndex >= totalSteps) {
+                    stopRelayAdvertiser()
+                    isNativeBroadcasting = false
+                    mainHandler.postDelayed({
+                        if (!isNativeBroadcasting && !MainActivity.isAdvertisingCurrently) {
+                            startPresenceHeartbeat(forceRefresh = true)
+                        }
+                    }, 60L)
+                    return
+                }
+
+                val chunk = orderedChunks[stepIndex % orderedChunks.size]
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    activeRelayAdvSetCallback?.let { cb ->
+                        try { bluetoothLeAdvertiser?.stopAdvertisingSet(cb) } catch (_: Exception) {}
+                    }
+                    activeRelayAdvSetCallback = null
+                }
+                try {
+                    bluetoothLeAdvertiser?.stopAdvertising(relayAdvertiseCallback)
+                } catch (_: Exception) {}
+
+                mainHandler.postDelayed({
+                    if (!isNativeBroadcasting || MainActivity.isAdvertisingCurrently) return@postDelayed
+                    try {
+                        val data = AdvertiseData.Builder()
+                            .setIncludeDeviceName(false)
+                            .setIncludeTxPowerLevel(false)
+                            .addManufacturerData(FLARE_MANUFACTURER_ID, chunk)
+                            .build()
+                        if (canUseCoded && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                            val params = AdvertisingSetParameters.Builder()
+                                .setLegacyMode(false)
+                                .setConnectable(false)
+                                .setScannable(false)
+                                .setInterval(AdvertisingSetParameters.INTERVAL_MIN)
+                                .setTxPowerLevel(AdvertisingSetParameters.TX_POWER_MAX)
+                                .setPrimaryPhy(BluetoothDevice.PHY_LE_CODED)
+                                .setSecondaryPhy(BluetoothDevice.PHY_LE_CODED)
+                                .build()
+                            val cb = object : AdvertisingSetCallback() {}
+                            activeRelayAdvSetCallback = cb
+                            advertiser.startAdvertisingSet(params, data, null, null, null, cb)
+                        } else {
+                            advertiser.startAdvertising(legacySettings, data, null, relayAdvertiseCallback)
+                        }
+                    } catch (_: Exception) {}
+                    mainHandler.postDelayed({ transmitStep(stepIndex + 1) }, stepDelayMs)
+                }, 20L)
+            }
+
+            transmitStep(0)
+        }, 200L)
+    }
+
+    private fun relayPacket(payload: ByteArray, useCodedPhy: Boolean = false) {
         val isAck = payload.size >= 3 && payload[2] == 0x41.toByte()
-        // 4200ms hold time for Delivery ACKs outlasts sender's 3500ms broadcast, guaranteeing delivery ticks!
-        val holdTime = if (isAck) 4200L else 1200L
+        val canUseCoded = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            useCodedPhy &&
+            bluetoothAdapter?.isLeCodedPhySupported == true &&
+            bluetoothAdapter?.isLeExtendedAdvertisingSupported == true
+        val holdTime = when {
+            canUseCoded -> 1300L
+            isAck -> 1100L
+            else -> 950L
+        }
 
         acquireTransientWakeLock(holdTime + 2000L)
         refreshBluetooth()
@@ -1474,14 +1883,17 @@ class MeshForegroundService : Service() {
             try {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                     try {
-                        if (payload.size > 48) {
-                            val isLeCodedSupported = bluetoothAdapter?.isLeCodedPhySupported == true
+                        val canUseExtended = bluetoothAdapter?.isLeExtendedAdvertisingSupported == true
+                        if (canUseCoded || (payload.size > 48 && canUseExtended)) {
+                            val targetPhy = if (canUseCoded) BluetoothDevice.PHY_LE_CODED else BluetoothDevice.PHY_LE_1M
                             val parameters = AdvertisingSetParameters.Builder()
                                 .setLegacyMode(false)
+                                .setConnectable(false)
+                                .setScannable(false)
                                 .setInterval(AdvertisingSetParameters.INTERVAL_MIN)
                                 .setTxPowerLevel(AdvertisingSetParameters.TX_POWER_MAX)
-                                .setPrimaryPhy(BluetoothDevice.PHY_LE_1M)
-                                .setSecondaryPhy(if (isLeCodedSupported) BluetoothDevice.PHY_LE_CODED else BluetoothDevice.PHY_LE_1M)
+                                .setPrimaryPhy(targetPhy)
+                                .setSecondaryPhy(targetPhy)
                                 .build()
 
                             val advertiseData = AdvertiseData.Builder()
@@ -1489,20 +1901,22 @@ class MeshForegroundService : Service() {
                                 .setIncludeTxPowerLevel(false)
                                 .addManufacturerData(FLARE_MANUFACTURER_ID, payload)
                                 .build()
-                            
+
                             val callback = object : AdvertisingSetCallback() {}
+                            activeRelayAdvSetCallback = callback
                             advertiser.startAdvertisingSet(parameters, advertiseData, null, null, null, callback)
-                            
+
                             mainHandler.postDelayed({
                                 try { advertiser.stopAdvertisingSet(callback) } catch (e: Exception) {}
-                                isNativeBroadcasting = false
-                                if (!MainActivity.isAppInForeground) {
-                                    mainHandler.postDelayed({
-                                        if (!MainActivity.isAppInForeground && !isNativeBroadcasting && !MainActivity.isAdvertisingCurrently) {
-                                            startBackgroundHeartbeat(forceRefresh = true)
-                                        }
-                                    }, 60L)
+                                if (activeRelayAdvSetCallback === callback) {
+                                    activeRelayAdvSetCallback = null
                                 }
+                                isNativeBroadcasting = false
+                                mainHandler.postDelayed({
+                                    if (!isNativeBroadcasting && !MainActivity.isAdvertisingCurrently) {
+                                        startPresenceHeartbeat(forceRefresh = true)
+                                    }
+                                }, 60L)
                             }, holdTime)
                             return@postDelayed
                         }
@@ -1539,24 +1953,20 @@ class MeshForegroundService : Service() {
                 mainHandler.postDelayed({
                     stopRelayAdvertiser()
                     isNativeBroadcasting = false
-                    if (!MainActivity.isAppInForeground) {
-                        mainHandler.postDelayed({
-                            if (!MainActivity.isAppInForeground && !isNativeBroadcasting && !MainActivity.isAdvertisingCurrently) {
-                                startBackgroundHeartbeat(forceRefresh = true)
-                            }
-                        }, 60L)
-                    }
+                    mainHandler.postDelayed({
+                        if (!isNativeBroadcasting && !MainActivity.isAdvertisingCurrently) {
+                            startPresenceHeartbeat(forceRefresh = true)
+                        }
+                    }, 60L)
                 }, holdTime)
             } catch (e: Exception) {
                 isNativeBroadcasting = false
                 isRelayAdvertising = false
-                if (!MainActivity.isAppInForeground) {
-                    mainHandler.postDelayed({
-                        if (!MainActivity.isAppInForeground && !isNativeBroadcasting && !MainActivity.isAdvertisingCurrently) {
-                            startBackgroundHeartbeat(forceRefresh = true)
-                        }
-                    }, 60L)
-                }
+                mainHandler.postDelayed({
+                    if (!isNativeBroadcasting && !MainActivity.isAdvertisingCurrently) {
+                        startPresenceHeartbeat(forceRefresh = true)
+                    }
+                }, 60L)
             }
         }, 60L)
     }

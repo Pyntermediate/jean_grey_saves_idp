@@ -2,7 +2,7 @@ name: test_1
 description: "A new Flutter project."
 publish_to: 'none'
 
-version: 1.1.0+92
+version: 1.2.0+93
 
 environment:
   sdk: ^3.12.2
@@ -24,7 +24,6 @@ dependencies:
   http: ^1.3.0
   url_launcher: ^6.3.1
   package_info_plus: ^8.1.3
-  flutter_p2p_connection: ^3.0.3
   path_provider: ^2.1.5
   mobile_scanner: ^7.4.1
 dev_dependencies:
@@ -40,6 +39,11 @@ flutter:
   assets:
     - assets/icon.png
     - assets/flame_symbol.png
+
+  fonts:
+    - family: Sherika
+      fonts:
+        - asset: assets/fonts/sherika-extrabold.otf
 
 flutter_launcher_icons:
   android: "launcher_icon"

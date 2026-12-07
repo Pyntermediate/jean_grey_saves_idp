@@ -54,4 +54,67 @@ class NotificationService {
       return false;
     }
   }
+
+  Future<bool> isBluetoothOn() async {
+    try {
+      final res = await _channel.invokeMethod<bool>('isBluetoothOn');
+      return res ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<bool> requestEnableBluetooth() async {
+    try {
+      final res = await _channel.invokeMethod<bool>('requestEnableBluetooth');
+      return res ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<bool> isLocationEnabled() async {
+    try {
+      final res = await _channel.invokeMethod<bool>('isLocationEnabled');
+      return res ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<bool> openLocationSettings() async {
+    try {
+      final res = await _channel.invokeMethod<bool>('openLocationSettings');
+      return res ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<bool> isPowerSaveMode() async {
+    try {
+      final res = await _channel.invokeMethod<bool>('isPowerSaveMode');
+      return res ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<bool> openBatterySaverSettings() async {
+    try {
+      final res = await _channel.invokeMethod<bool>('openBatterySaverSettings');
+      return res ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<bool> isForegroundServiceRunning() async {
+    try {
+      final res = await _channel.invokeMethod<bool>('isForegroundServiceRunning');
+      return res ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
 }

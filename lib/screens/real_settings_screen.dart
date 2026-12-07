@@ -5,6 +5,7 @@ import '../services/theme_manager.dart';
 import '../services/notification_service.dart';
 import '../services/contact_vault.dart';
 import '../widgets/neu_widgets.dart';
+import '../widgets/mesh_readiness_sheet.dart';
 
 class RealSettingsScreen extends StatefulWidget {
   const RealSettingsScreen({super.key});
@@ -158,10 +159,25 @@ class _RealSettingsScreenState extends State<RealSettingsScreen> {
                   activeThumbColor: Theme.of(context).colorScheme.primary,
                 ),
                 const Divider(),
+                ListTile(
+                  title: const Text('Mesh Diagnostics'),
+                  subtitle: const Text('Verify Bluetooth, power, and permission readiness'),
+                  trailing: const Icon(Icons.chevron_right, size: 20),
+                  onTap: () => MeshReadinessSheet.show(context),
+                ),
+                const Divider(),
                 SwitchListTile(
-                  title: const Text('Dark Theme'),
+                  title: const Text('Dark Mode'),
                   value: ThemeManager.instance.isDarkMode,
                   onChanged: (value) => ThemeManager.instance.toggleTheme(),
+                  activeThumbColor: Theme.of(context).colorScheme.primary,
+                ),
+                const Divider(),
+                SwitchListTile(
+                  title: const Text('Ambient Mode'),
+                  subtitle: const Text('Cyan glow accents for night environment'),
+                  value: ThemeManager.instance.isAmbientMode,
+                  onChanged: (value) => ThemeManager.instance.setAmbientMode(value),
                   activeThumbColor: Theme.of(context).colorScheme.primary,
                 ),
               ],

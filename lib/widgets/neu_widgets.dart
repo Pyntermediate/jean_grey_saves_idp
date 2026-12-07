@@ -1,5 +1,6 @@
 import 'dart:math' as math;
 import 'package:flutter/material.dart';
+import '../services/theme_manager.dart';
 
 /// Exact Stitch Aurora Atmosphere Background (#0b1015 in Dark, #f8fafc in Light)
 /// Features multiple independently drifting atmospheric components (Cyan, Emerald, Azure, and Neon Teal)
@@ -37,6 +38,7 @@ class _AuroraBackgroundState extends State<AuroraBackground> with SingleTickerPr
       animation: _controller,
       builder: (context, _) {
         final isDark = Theme.of(context).brightness == Brightness.dark;
+        final isAmbient = ThemeManager.instance.isAmbientMode;
         final p = _controller.value;
 
         // Several independent moving components with distinct frequencies, paths & phase angles
@@ -80,12 +82,14 @@ class _AuroraBackgroundState extends State<AuroraBackground> with SingleTickerPr
               child: Stack(
                 fit: StackFit.expand,
                 children: [
-                  // Base Canvas: #0B1015 (Dark OLED) or #F8FAFC (Light Slate)
+                  // Base Canvas: Neutral #0A0D12 (Dark) / #071018 (Ambient) or #F8FAFC (Light)
                   ColoredBox(
-                    color: isDark ? const Color(0xFF0B1015) : const Color(0xFFF8FAFC),
+                    color: isDark
+                        ? (isAmbient ? const Color(0xFF071018) : ThemeManager.darkBg)
+                        : const Color(0xFFF8FAFC),
                   ),
 
-                  // 1. Primary Cyan Bloom (Stitch Spec)
+                  // 1. Primary Subtle Atmosphere Bloom
                   Positioned.fill(
                     child: DecoratedBox(
                       decoration: BoxDecoration(
@@ -93,11 +97,17 @@ class _AuroraBackgroundState extends State<AuroraBackground> with SingleTickerPr
                           center: alignCyan,
                           radius: radiusCyan,
                           colors: isDark
-                              ? const [
-                                  Color(0x2206B6D4), // rgba(6, 182, 212, 0.13)
-                                  Color(0x0E0E7490), // rgba(14, 116, 144, 0.05)
-                                  Colors.transparent,
-                                ]
+                              ? (isAmbient
+                                  ? const [
+                                      Color(0x2206B6D4),
+                                      Color(0x0E0E7490),
+                                      Colors.transparent,
+                                    ]
+                                  : const [
+                                      Color(0x1038BDF8), // Subtle refined blue mist
+                                      Color(0x061E3A5F),
+                                      Colors.transparent,
+                                    ])
                               : const [
                                   Color(0x1406B6D4),
                                   Color(0x060EA5E9),
@@ -117,10 +127,15 @@ class _AuroraBackgroundState extends State<AuroraBackground> with SingleTickerPr
                           center: alignAzure,
                           radius: radiusAzure,
                           colors: isDark
-                              ? const [
-                                  Color(0x120EA5E9), // rgba(14, 165, 233, 0.07)
-                                  Colors.transparent,
-                                ]
+                              ? (isAmbient
+                                  ? const [
+                                      Color(0x120EA5E9),
+                                      Colors.transparent,
+                                    ]
+                                  : const [
+                                      Color(0x080EA5E9),
+                                      Colors.transparent,
+                                    ])
                               : const [
                                   Color(0x0D0EA5E9),
                                   Colors.transparent,
@@ -131,7 +146,7 @@ class _AuroraBackgroundState extends State<AuroraBackground> with SingleTickerPr
                     ),
                   ),
 
-                  // 3. Top-Right Neon Teal Veil
+                  // 3. Top-Right Veil
                   Positioned.fill(
                     child: DecoratedBox(
                       decoration: BoxDecoration(
@@ -139,10 +154,15 @@ class _AuroraBackgroundState extends State<AuroraBackground> with SingleTickerPr
                           center: alignTeal,
                           radius: radiusTeal,
                           colors: isDark
-                              ? const [
-                                  Color(0x1014B8A6), // rgba(20, 184, 166, 0.06)
-                                  Colors.transparent,
-                                ]
+                              ? (isAmbient
+                                  ? const [
+                                      Color(0x1014B8A6),
+                                      Colors.transparent,
+                                    ]
+                                  : const [
+                                      Color(0x0638BDF8),
+                                      Colors.transparent,
+                                    ])
                               : const [
                                   Color(0x0A14B8A6),
                                   Colors.transparent,
@@ -153,7 +173,7 @@ class _AuroraBackgroundState extends State<AuroraBackground> with SingleTickerPr
                     ),
                   ),
 
-                  // 4. Bottom-Right Emerald Ambient Bloom (Stitch Spec)
+                  // 4. Bottom-Right Ambient Bloom
                   Positioned.fill(
                     child: DecoratedBox(
                       decoration: BoxDecoration(
@@ -161,10 +181,15 @@ class _AuroraBackgroundState extends State<AuroraBackground> with SingleTickerPr
                           center: alignEmerald,
                           radius: radiusEmerald,
                           colors: isDark
-                              ? const [
-                                  Color(0x0F10B981), // rgba(16, 185, 129, 0.06)
-                                  Colors.transparent,
-                                ]
+                              ? (isAmbient
+                                  ? const [
+                                      Color(0x0F10B981),
+                                      Colors.transparent,
+                                    ]
+                                  : const [
+                                      Color(0x0610B981),
+                                      Colors.transparent,
+                                    ])
                               : const [
                                   Color(0x0B10B981),
                                   Colors.transparent,
@@ -216,18 +241,23 @@ class NeuContainer extends StatelessWidget {
     final theme = Theme.of(context);
     final isDark = theme.brightness == Brightness.dark;
 
-    // Background: Clean elevated surface when selected
+    // Background: Crisp tonal elevation in Dark Mode (Level 1 #141920 -> Level 2 #1E2631)
+    final isAmbient = ThemeManager.instance.isAmbientMode;
     final baseColor = customColor ??
         (isSelected
-            ? (isDark ? const Color(0xCC182434) : const Color(0xFFFFFFFF))
-            : (isDark ? const Color(0x8C121820) : const Color(0xE6FFFFFF)));
+            ? (isDark
+                ? (isAmbient ? const Color(0xE0142438) : const Color(0xFA1E2631))
+                : const Color(0xFFFFFFFF))
+            : (isDark
+                ? (isAmbient ? const Color(0xB80D1929) : const Color(0xF0141920))
+                : const Color(0xE6FFFFFF)));
 
-    // Border: Subtle, clean, non-glowing outline
+    // Border: Crisp neutral 1px hairline in Dark Mode (subtle elevation step on selection)
     final effectiveBorder = border ??
         Border.all(
           color: isSelected
-              ? (isDark ? const Color(0x38FFFFFF) : theme.colorScheme.outline)
-              : (isDark ? const Color(0x14FFFFFF) : const Color(0xFFE2E8F0)),
+              ? (isDark ? ThemeManager.darkHairline(elevated: true) : theme.colorScheme.outline)
+              : (isDark ? ThemeManager.darkHairline() : const Color(0xFFE2E8F0)),
           width: 1.0,
         );
 

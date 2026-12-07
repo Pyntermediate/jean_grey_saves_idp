@@ -198,14 +198,15 @@ class _RealKeyVaultScreenState extends State<RealKeyVaultScreen> with AutomaticK
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Container(
-              height: 48,
+              height: 50,
               padding: const EdgeInsets.symmetric(horizontal: 18),
               alignment: Alignment.centerLeft,
               child: Text(
                 'Contacts',
-                style: GoogleFonts.outfit(
-                  fontSize: 22,
-                  fontWeight: FontWeight.bold,
+                style: ThemeManager.displayHeadingStyle(
+                  fontSize: 24,
+                  fontWeight: FontWeight.w700,
+                  letterSpacing: 0.45,
                   color: theme.colorScheme.onSurface,
                 ),
               ),
@@ -222,18 +223,42 @@ class _RealKeyVaultScreenState extends State<RealKeyVaultScreen> with AutomaticK
                   Expanded(
                     child: Container(
                       decoration: BoxDecoration(
-                        gradient: const LinearGradient(
-                          colors: [Color(0xFF0072FF), Color(0xFF00D2FF)],
-                          begin: Alignment.topLeft,
-                          end: Alignment.bottomRight,
-                        ),
+                        color: ThemeManager.dullBlue(isDark),
                         borderRadius: BorderRadius.circular(12),
+                        border: Border.all(
+                          color: isDark
+                              ? Colors.white.withValues(alpha: 0.16)
+                              : const Color(0xFF5A87B0).withValues(alpha: 0.35),
+                          width: 1.0,
+                        ),
                         boxShadow: [
-                          BoxShadow(
-                            color: const Color(0xFF0072FF).withValues(alpha: isDark ? 0.35 : 0.2),
-                            blurRadius: 10,
-                            offset: const Offset(0, 3),
-                          ),
+                          if (isDark) ...[
+                            BoxShadow(
+                              color: Colors.black.withValues(alpha: 0.60),
+                              offset: const Offset(0, 4),
+                              blurRadius: 14,
+                              spreadRadius: 1,
+                            ),
+                            BoxShadow(
+                              color: Colors.black.withValues(alpha: 0.30),
+                              offset: const Offset(0, 1),
+                              blurRadius: 4,
+                              spreadRadius: 0,
+                            ),
+                          ] else ...[
+                            BoxShadow(
+                              color: const Color(0xFF0F172A).withValues(alpha: 0.12),
+                              offset: const Offset(0, 4),
+                              blurRadius: 12,
+                              spreadRadius: 1,
+                            ),
+                            BoxShadow(
+                              color: const Color(0xFF0F172A).withValues(alpha: 0.04),
+                              offset: const Offset(0, 1),
+                              blurRadius: 4,
+                              spreadRadius: 0,
+                            ),
+                          ],
                         ],
                       ),
                       child: ElevatedButton.icon(
@@ -255,20 +280,66 @@ class _RealKeyVaultScreenState extends State<RealKeyVaultScreen> with AutomaticK
                   ),
                   const SizedBox(width: 12),
                   Expanded(
-                    child: OutlinedButton.icon(
-                      onPressed: _showManualSyncOverlay,
-                      icon: Icon(Icons.qr_code, size: 18, color: isDark ? ThemeManager.accentCyan : ThemeManager.accentBlue),
-                      label: Text('Show My QR', style: TextStyle(color: isDark ? ThemeManager.darkText : ThemeManager.lightText, fontWeight: FontWeight.bold)),
-                      style: OutlinedButton.styleFrom(
-                        padding: const EdgeInsets.symmetric(vertical: 14),
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(12),
+                    child: Container(
+                      decoration: BoxDecoration(
+                        color: isDark
+                            ? (ThemeManager.instance.isAmbientMode ? const Color(0xCC182434) : ThemeManager.darkSurfaceAlt)
+                            : const Color(0xFFFFFFFF),
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(
+                          color: isDark ? ThemeManager.darkHairline(elevated: true) : ThemeManager.lightBorder,
+                          width: 1.0,
                         ),
-                        side: BorderSide(
-                          color: isDark ? const Color(0x3300F2FE) : ThemeManager.lightBorder,
-                          width: 1,
+                        boxShadow: [
+                          if (isDark) ...[
+                            BoxShadow(
+                              color: Colors.black.withValues(alpha: 0.60),
+                              offset: const Offset(0, 4),
+                              blurRadius: 14,
+                              spreadRadius: 1,
+                            ),
+                            BoxShadow(
+                              color: Colors.black.withValues(alpha: 0.30),
+                              offset: const Offset(0, 1),
+                              blurRadius: 4,
+                              spreadRadius: 0,
+                            ),
+                          ] else ...[
+                            BoxShadow(
+                              color: const Color(0xFF0F172A).withValues(alpha: 0.12),
+                              offset: const Offset(0, 4),
+                              blurRadius: 12,
+                              spreadRadius: 1,
+                            ),
+                            BoxShadow(
+                              color: const Color(0xFF0F172A).withValues(alpha: 0.04),
+                              offset: const Offset(0, 1),
+                              blurRadius: 4,
+                              spreadRadius: 0,
+                            ),
+                          ],
+                        ],
+                      ),
+                      child: ElevatedButton.icon(
+                        onPressed: _showManualSyncOverlay,
+                        icon: Icon(Icons.qr_code, size: 18, color: isDark ? ThemeManager.darkAccent() : ThemeManager.accentBlue),
+                        label: Text(
+                          'Show My QR',
+                          style: TextStyle(
+                            color: isDark ? ThemeManager.darkText : ThemeManager.lightText,
+                            fontWeight: FontWeight.bold,
+                          ),
                         ),
-                        backgroundColor: isDark ? const Color(0x1400F2FE) : Colors.transparent,
+                        style: ElevatedButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(vertical: 14),
+                          backgroundColor: Colors.transparent,
+                          foregroundColor: isDark ? ThemeManager.darkText : ThemeManager.lightText,
+                          shadowColor: Colors.transparent,
+                          elevation: 0,
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                        ),
                       ),
                     ),
                   ),
@@ -379,61 +450,59 @@ class _RealKeyVaultScreenState extends State<RealKeyVaultScreen> with AutomaticK
                         )
                       else
                         ...contacts.map((contact) {
-                          final hasApp = contact.isAppInstalled;
+                          final trimmedName = contact.name.trim();
+                          final initial = trimmedName.isEmpty
+                              ? '?'
+                              : String.fromCharCode(trimmedName.runes.first).toUpperCase();
+                          final avatarColor = isDark ? ThemeManager.darkAccent() : ThemeManager.accentBlue;
                           return NeuContainer(
                             margin: const EdgeInsets.only(bottom: 8),
                             padding: const EdgeInsets.all(12),
                             child: Row(
                               children: [
                                   Container(
-                                    width: 36,
-                                    height: 36,
+                                    width: 40,
+                                    height: 40,
                                     decoration: BoxDecoration(
                                       shape: BoxShape.circle,
-                                      color: (hasApp ? ThemeManager.accentGreen : ThemeManager.accentAmber)
-                                          .withValues(alpha: 0.15),
+                                      color: avatarColor.withValues(alpha: 0.15),
                                       border: Border.all(
-                                        color: (hasApp ? ThemeManager.accentGreen : ThemeManager.accentAmber)
-                                            .withValues(alpha: 0.35),
+                                        color: avatarColor.withValues(alpha: 0.35),
+                                        width: 1,
                                       ),
                                     ),
-                                    child: Icon(
-                                      hasApp ? Icons.lock_outline : Icons.sms_outlined,
-                                      color: hasApp ? ThemeManager.accentGreen : ThemeManager.accentAmber,
-                                      size: 18,
+                                    child: Center(
+                                      child: Text(
+                                        initial,
+                                        style: GoogleFonts.outfit(
+                                          fontSize: 16,
+                                          fontWeight: FontWeight.w700,
+                                          color: avatarColor,
+                                        ),
+                                      ),
                                     ),
                                   ),
                                   const SizedBox(width: 12),
                                   Expanded(
                                     child: Column(
                                       crossAxisAlignment: CrossAxisAlignment.start,
+                                      mainAxisAlignment: MainAxisAlignment.center,
                                       children: [
                                         Text(
                                           contact.name,
-                                          style: GoogleFonts.outfit(fontSize: 13, fontWeight: FontWeight.bold),
+                                          style: GoogleFonts.outfit(fontSize: 14, fontWeight: FontWeight.bold),
                                         ),
                                         if (contact.phoneNumber.isNotEmpty)
                                           Text(
                                             contact.phoneNumber,
                                             style: TextStyle(fontSize: 11, color: isDark ? ThemeManager.darkTextMuted : ThemeManager.lightTextMuted),
                                           ),
-                                        Text(
-                                          hasApp
-                                              ? (contact.publicKey.isNotEmpty ? 'Security Key: ${contact.publicKey}' : 'Private Messaging Enabled')
-                                              : 'No App • Gateway SMS Fallback',
-                                          style: GoogleFonts.jetBrainsMono(
-                                            fontSize: 10,
-                                            color: hasApp ? ThemeManager.accentGreen : ThemeManager.accentAmber,
-                                          ),
-                                          maxLines: 1,
-                                          overflow: TextOverflow.ellipsis,
-                                        ),
                                       ],
                                     ),
                                   ),
                                   IconButton(
                                     icon: const Icon(Icons.copy, size: 16),
-                                    color: (isDark ? ThemeManager.accentCyan : ThemeManager.accentBlue).withValues(alpha: 0.8),
+                                    color: (isDark ? ThemeManager.darkAccent() : ThemeManager.accentBlue).withValues(alpha: 0.85),
                                     tooltip: 'Copy Public Key',
                                   onPressed: () {
                                     if (contact.publicKey.isNotEmpty) {
@@ -446,7 +515,7 @@ class _RealKeyVaultScreenState extends State<RealKeyVaultScreen> with AutomaticK
                                 ),
                                 IconButton(
                                   icon: const Icon(Icons.delete_outline, size: 18),
-                                  color: ThemeManager.accentRed.withValues(alpha: 0.7),
+                                  color: ThemeManager.mutedRed(isDark).withValues(alpha: 0.8),
                                   tooltip: 'Delete Contact',
                                   onPressed: () async {
                                     final confirm = await showDialog<bool>(
@@ -461,7 +530,7 @@ class _RealKeyVaultScreenState extends State<RealKeyVaultScreen> with AutomaticK
                                           ),
                                           TextButton(
                                             onPressed: () => Navigator.pop(context, true),
-                                            style: TextButton.styleFrom(foregroundColor: ThemeManager.accentRed),
+                                            style: TextButton.styleFrom(foregroundColor: ThemeManager.mutedRed(isDark)),
                                             child: const Text('Delete'),
                                           ),
                                         ],
@@ -484,7 +553,7 @@ class _RealKeyVaultScreenState extends State<RealKeyVaultScreen> with AutomaticK
               const SizedBox(height: 24),
               Center(
                 child: Text(
-                  'Flare v1.1',
+                  'Flare v1.2',
                   textAlign: TextAlign.center,
                   style: TextStyle(
                     fontSize: 10,

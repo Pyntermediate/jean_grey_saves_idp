@@ -30,6 +30,47 @@ class ContactVault {
     return 0x1fffffff & (hash + ((0x00003fff & hash) << 15));
   }
 
+  /// Detects whether a stored public key is a synthetic hash placeholder rather than a real SHA-256 key
+  static bool isSyntheticKey(String pubKey) {
+    final clean = pubKey.trim().replaceAll('PUB_KEY_', '').replaceAll('HASH_', '').toUpperCase();
+    if (clean.length != 16) return true;
+    if (clean.startsWith('0000')) return true;
+    // generateKeyForHash pads index (0..999999) to 12 hex chars at offset 4 -> always starts with '000000' at [4..10]
+    if (clean.substring(4, 10) == '000000') return true;
+    return false;
+  }
+
+  /// Automatically upgrades any contact matching [senderHash] from a synthetic placeholder key to [realPubKey]
+  static Future<bool> upgradeContactKeyForHash(int senderHash, String realPubKey) async {
+    if (senderHash == 0 || realPubKey.isEmpty) return false;
+    final normalized = realPubKey.startsWith('PUB_KEY_')
+        ? realPubKey.trim().toUpperCase()
+        : 'PUB_KEY_${realPubKey.trim().toUpperCase()}';
+    if (isSyntheticKey(normalized)) return false;
+    if ((consistentHash(normalized) & 0xFFFF) != (senderHash & 0xFFFF)) return false;
+
+    bool upgraded = false;
+    for (int i = 0; i < _contacts.length; i++) {
+      final c = _contacts[i];
+      if (matchesSender(c, senderHash) && c.publicKey.trim().toUpperCase() != normalized) {
+        _contacts[i] = ContactKey(
+          id: c.id,
+          name: c.name,
+          phoneNumber: c.phoneNumber,
+          publicKey: normalized,
+          isAppInstalled: true,
+          lastSynced: DateTime.now(),
+        );
+        upgraded = true;
+      }
+    }
+    if (upgraded) {
+      updateNotifier.value++;
+      await _saveToDisk();
+    }
+    return upgraded;
+  }
+
   /// Synthesizes a valid 16-hex public key string that mathematically hashes to [targetHash]
   /// Guaranteed to evaluate to (consistentHash(key) & 0xFFFF) == targetHash in <10ms
   static String generateKeyForHash(int targetHash) {

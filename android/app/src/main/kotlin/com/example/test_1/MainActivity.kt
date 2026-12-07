@@ -15,6 +15,7 @@ import android.os.ParcelUuid
 import android.os.PowerManager
 import android.provider.Settings
 import android.net.Uri
+import android.location.LocationManager
 import androidx.annotation.NonNull
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
@@ -27,16 +28,20 @@ class MainActivity : FlutterActivity() {
     private val METHOD_CHANNEL = "com.example.flare/ble"
     private val PACKET_EVENT_CHANNEL = "com.example.flare/packet_stream"
     private val STATUS_EVENT_CHANNEL = "com.example.flare/status_stream"
+    private val WIFI_P2P_METHOD_CHANNEL = "com.example.flare/wifi_p2p"
+    private val WIFI_P2P_EVENT_CHANNEL = "com.example.flare/wifi_p2p_events"
 
     private val FLARE_MANUFACTURER_ID = 0x5251 // Flare radio frame identifier
 
     private var bluetoothAdapter: BluetoothAdapter? = null
     private var bluetoothLeAdvertiser: BluetoothLeAdvertiser? = null
+    private var wifiDirectManager: WifiDirectTransferManager? = null
 
     private var packetEventSink: EventChannel.EventSink? = null
     private var statusEventSink: EventChannel.EventSink? = null
 
     private var currentAdvertisingSet: AdvertisingSet? = null
+    private var lastRequestedAdvPayload: ByteArray? = null
     private var isAdvertising = false
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -86,11 +91,19 @@ class MainActivity : FlutterActivity() {
         bluetoothLeAdvertiser = bluetoothAdapter?.bluetoothLeAdvertiser
     }
 
-    fun onPacketReceived(payload: ByteArray, rssi: Int, deviceAddress: String) {
+    fun onPacketReceived(
+        payload: ByteArray,
+        rssi: Int,
+        deviceAddress: String,
+        primaryPhy: Int = 1,
+        secondaryPhy: Int = 0
+    ) {
         val dataMap = HashMap<String, Any>()
         dataMap["payload"] = payload
         dataMap["rssi"] = rssi
         dataMap["deviceAddress"] = deviceAddress
+        dataMap["primaryPhy"] = primaryPhy
+        dataMap["secondaryPhy"] = secondaryPhy
         dataMap["timestamp"] = System.currentTimeMillis()
 
         mainHandler.post {
@@ -104,9 +117,11 @@ class MainActivity : FlutterActivity() {
                 val payload = intent.getByteArrayExtra("payload")
                 val rssi = intent.getIntExtra("rssi", 0)
                 val deviceAddress = intent.getStringExtra("deviceAddress") ?: "UNKNOWN"
+                val primaryPhy = intent.getIntExtra("primaryPhy", 1)
+                val secondaryPhy = intent.getIntExtra("secondaryPhy", 0)
 
                 if (payload != null) {
-                    onPacketReceived(payload, rssi, deviceAddress)
+                    onPacketReceived(payload, rssi, deviceAddress, primaryPhy, secondaryPhy)
                 }
             }
         }
@@ -128,6 +143,7 @@ class MainActivity : FlutterActivity() {
         super.onResume()
         activeInstance = this
         isAppInForeground = true
+        wifiDirectManager?.activity = this
         registerBluetoothStateReceiver()
         refreshBluetooth()
         registerPacketReceiver()
@@ -145,6 +161,8 @@ class MainActivity : FlutterActivity() {
     override fun onDestroy() {
         super.onDestroy()
         isAppInForeground = false
+        wifiDirectManager?.activity = null
+        wifiDirectManager?.dispose()
         unregisterBluetoothStateReceiver()
         if (activeInstance == this) {
             activeInstance = null
@@ -249,6 +267,56 @@ class MainActivity : FlutterActivity() {
                         result.success(true)
                     }
                 }
+                "isBluetoothOn" -> {
+                    val bm = getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+                    result.success(bm?.adapter?.isEnabled == true)
+                }
+                "requestEnableBluetooth" -> {
+                    try {
+                        val intent = Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE)
+                        intent.flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                        startActivity(intent)
+                        result.success(true)
+                    } catch (e: Exception) {
+                        result.success(false)
+                    }
+                }
+                "isLocationEnabled" -> {
+                    val lm = getSystemService(Context.LOCATION_SERVICE) as? LocationManager
+                    val gps = lm?.isProviderEnabled(LocationManager.GPS_PROVIDER) == true
+                    val network = lm?.isProviderEnabled(LocationManager.NETWORK_PROVIDER) == true
+                    result.success(gps || network)
+                }
+                "openLocationSettings" -> {
+                    try {
+                        val intent = Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS)
+                        intent.flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                        startActivity(intent)
+                        result.success(true)
+                    } catch (e: Exception) {
+                        result.success(false)
+                    }
+                }
+                "isPowerSaveMode" -> {
+                    val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+                    result.success(pm?.isPowerSaveMode == true)
+                }
+                "openBatterySaverSettings" -> {
+                    try {
+                        val intent = Intent(Settings.ACTION_BATTERY_SAVER_SETTINGS)
+                        intent.flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                        startActivity(intent)
+                        result.success(true)
+                    } catch (e: Exception) {
+                        result.success(false)
+                    }
+                }
+                "isForegroundServiceRunning" -> {
+                    val prefs = applicationContext.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
+                    val isMuleEnabled = prefs.getBoolean("flutter.is_mule_enabled", true)
+                    val isRunning = isMuleEnabled && MeshForegroundService.isServiceRunning && MeshForegroundService.serviceInstance != null
+                    result.success(isRunning)
+                }
                 else -> result.notImplemented()
             }
         }
@@ -327,6 +395,15 @@ class MainActivity : FlutterActivity() {
                     result.success(true)
                 }
 
+                "setActiveChatTarget" -> {
+                    val peerHash = call.argument<Int>("peerHash") ?: 0
+                    MeshForegroundService.serviceInstance?.activeChatPeerHash = peerHash
+                    if (peerHash != 0) {
+                        MeshForegroundService.serviceInstance?.startPresenceHeartbeat(forceRefresh = true)
+                    }
+                    result.success(true)
+                }
+
                 else -> result.notImplemented()
             }
         }
@@ -355,6 +432,50 @@ class MainActivity : FlutterActivity() {
                 }
             }
         )
+
+        // Isolated Native 2.4 GHz Wi-Fi Direct File Transfer Channel (zero Bluetooth interaction)
+        val wfdMgr = WifiDirectTransferManager(applicationContext).also {
+            it.activity = this
+            wifiDirectManager = it
+        }
+
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, WIFI_P2P_METHOD_CHANNEL)
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "startHosting" -> {
+                        val filePath = call.argument<String>("filePath") ?: ""
+                        val deviceTag = call.argument<String>("deviceTag") ?: "FL01"
+                        wfdMgr.startHostingAndStageFile(filePath, deviceTag, result)
+                    }
+                    "connectAndReceive" -> {
+                        val ssid = call.argument<String>("ssid") ?: ""
+                        val psk = call.argument<String>("psk") ?: ""
+                        val saveDir = call.argument<String>("saveDir") ?: applicationContext.filesDir.absolutePath
+                        if (ssid.isEmpty() || psk.isEmpty()) {
+                            result.success(false)
+                        } else {
+                            wfdMgr.connectAndReceiveFile(ssid, psk, saveDir, result)
+                        }
+                    }
+                    "stop" -> {
+                        wfdMgr.stop()
+                        result.success(true)
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+
+        EventChannel(flutterEngine.dartExecutor.binaryMessenger, WIFI_P2P_EVENT_CHANNEL).setStreamHandler(
+            object : EventChannel.StreamHandler {
+                override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
+                    wfdMgr.eventSink = events
+                }
+
+                override fun onCancel(arguments: Any?) {
+                    wfdMgr.eventSink = null
+                }
+            }
+        )
     }
 
     private fun startHardwareAdvertising(payload: ByteArray, phyMode: String, result: MethodChannel.Result) {
@@ -365,33 +486,72 @@ class MainActivity : FlutterActivity() {
             return
         }
 
-        // Cleanly stop any existing advertising and heartbeats
+        // Cleanly stop any existing advertising, relays, and heartbeats
         MeshForegroundService.serviceInstance?.stopBackgroundHeartbeat()
         MeshForegroundService.serviceInstance?.stopPresenceHeartbeatAdvertiser()
+        MeshForegroundService.serviceInstance?.stopRelayAdvertiser()
         try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && currentAdvertisingSet != null) {
-                advertiser.stopAdvertisingSet(advertisingSetCallback)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                try {
+                    advertiser.stopAdvertisingSet(advertisingSetCallback)
+                } catch (_: Exception) {}
                 currentAdvertisingSet = null
             }
-            advertiser.stopAdvertising(legacyAdvertiseCallback)
+            try {
+                advertiser.stopAdvertising(legacyAdvertiseCallback)
+            } catch (_: Exception) {}
         } catch (e: Exception) {}
         isAdvertising = false
         isAdvertisingCurrently = false
+        lastRequestedAdvPayload = payload
+
+        fun startLegacyFallback(rawPayload: ByteArray) {
+            val legacySettings = AdvertiseSettings.Builder()
+                .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
+                .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_HIGH)
+                .setConnectable(false)
+                .setTimeout(0)
+                .build()
+
+            val chunk1 = if (rawPayload.size > 24) rawPayload.copyOfRange(0, 24) else rawPayload
+            val legacyData = AdvertiseData.Builder()
+                .setIncludeDeviceName(false)
+                .setIncludeTxPowerLevel(false)
+                .addManufacturerData(FLARE_MANUFACTURER_ID, chunk1)
+                .build()
+
+            val scanResponse = if (rawPayload.size > 24) {
+                val chunk2 = rawPayload.copyOfRange(24, rawPayload.size.coerceAtMost(51))
+                AdvertiseData.Builder()
+                    .setIncludeDeviceName(false)
+                    .setIncludeTxPowerLevel(false)
+                    .addManufacturerData(FLARE_MANUFACTURER_ID + 1, chunk2)
+                    .build()
+            } else null
+
+            advertiser.startAdvertising(legacySettings, legacyData, scanResponse, legacyAdvertiseCallback)
+            isAdvertising = true
+            isAdvertisingCurrently = true
+        }
 
         fun executeStart() {
             try {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                     try {
-                        val isLeCodedSupported = bluetoothAdapter?.isLeCodedPhySupported == true
+                        val isLeCodedSupported = bluetoothAdapter?.isLeCodedPhySupported == true &&
+                            bluetoothAdapter?.isLeExtendedAdvertisingSupported == true
                         val useCoded = phyMode == "leCodedS8" && isLeCodedSupported
 
-                        if (useCoded || payload.size > 48) {
+                        if (useCoded || (payload.size > 48 && bluetoothAdapter?.isLeExtendedAdvertisingSupported == true)) {
+                            val targetPhy = if (useCoded) BluetoothDevice.PHY_LE_CODED else BluetoothDevice.PHY_LE_1M
                             val parameters = AdvertisingSetParameters.Builder()
                                 .setLegacyMode(false)
+                                .setConnectable(false)
+                                .setScannable(false)
                                 .setInterval(AdvertisingSetParameters.INTERVAL_MIN)
                                 .setTxPowerLevel(AdvertisingSetParameters.TX_POWER_MAX)
-                                .setPrimaryPhy(BluetoothDevice.PHY_LE_1M)
-                                .setSecondaryPhy(if (useCoded) BluetoothDevice.PHY_LE_CODED else BluetoothDevice.PHY_LE_1M)
+                                .setPrimaryPhy(targetPhy)
+                                .setSecondaryPhy(targetPhy)
                                 .build()
 
                             val advertiseData = AdvertiseData.Builder()
@@ -407,36 +567,11 @@ class MainActivity : FlutterActivity() {
                             return
                         }
                     } catch (e: Exception) {
-                        // Fall back to legacy
+                        // Fall back to legacy 1M below
                     }
                 }
-                
-                val legacySettings = AdvertiseSettings.Builder()
-                    .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
-                    .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_HIGH)
-                    .setConnectable(false)
-                    .setTimeout(0)
-                    .build()
 
-                val chunk1 = if (payload.size > 24) payload.copyOfRange(0, 24) else payload
-                val legacyData = AdvertiseData.Builder()
-                    .setIncludeDeviceName(false)
-                    .setIncludeTxPowerLevel(false)
-                    .addManufacturerData(FLARE_MANUFACTURER_ID, chunk1)
-                    .build()
-
-                val scanResponse = if (payload.size > 24) {
-                    val chunk2 = payload.copyOfRange(24, payload.size.coerceAtMost(51))
-                    AdvertiseData.Builder()
-                        .setIncludeDeviceName(false)
-                        .setIncludeTxPowerLevel(false)
-                        .addManufacturerData(FLARE_MANUFACTURER_ID + 1, chunk2)
-                        .build()
-                } else null
-
-                advertiser.startAdvertising(legacySettings, legacyData, scanResponse, legacyAdvertiseCallback)
-                isAdvertising = true
-                isAdvertisingCurrently = true
+                startLegacyFallback(payload)
                 result.success(true)
             } catch (e: Exception) {
                 isAdvertisingCurrently = false
@@ -444,10 +579,10 @@ class MainActivity : FlutterActivity() {
             }
         }
 
-        // Wait 50ms to ensure the Android Bluetooth daemon frees any previous hardware advertising slot
+        // Minimal 20ms delay ensures Android Bluetooth daemon frees any previous hardware advertising slot
         mainHandler.postDelayed({
             executeStart()
-        }, 50L)
+        }, 20L)
     }
 
     private val advertisingSetCallback = object : AdvertisingSetCallback() {
@@ -459,6 +594,29 @@ class MainActivity : FlutterActivity() {
                     isAdvertisingCurrently = true
                     notifyStatus("ADVERTISING_STARTED", mapOf("phy" to "leCodedS8"))
                 } else {
+                    currentAdvertisingSet = null
+                    // Hardware rejected extended/coded advertising set; gracefully fall back to legacy 1M
+                    val fallbackBytes = lastRequestedAdvPayload
+                    val adv = bluetoothLeAdvertiser ?: bluetoothAdapter?.bluetoothLeAdvertiser
+                    if (fallbackBytes != null && adv != null && bluetoothAdapter?.isEnabled == true) {
+                        try {
+                            val legacySettings = AdvertiseSettings.Builder()
+                                .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
+                                .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_HIGH)
+                                .setConnectable(false)
+                                .setTimeout(0)
+                                .build()
+                            val chunk1 = if (fallbackBytes.size > 24) fallbackBytes.copyOfRange(0, 24) else fallbackBytes
+                            val legacyData = AdvertiseData.Builder()
+                                .setIncludeDeviceName(false)
+                                .setIncludeTxPowerLevel(false)
+                                .addManufacturerData(FLARE_MANUFACTURER_ID, chunk1)
+                                .build()
+                            adv.startAdvertising(legacySettings, legacyData, null, legacyAdvertiseCallback)
+                            return@post
+                        } catch (_: Exception) {}
+                    }
+                    isAdvertising = false
                     isAdvertisingCurrently = false
                     notifyStatus("ADVERTISING_FAILED", mapOf("errorCode" to status))
                 }
@@ -503,12 +661,17 @@ class MainActivity : FlutterActivity() {
         refreshBluetooth()
         val adv = bluetoothLeAdvertiser ?: bluetoothAdapter?.bluetoothLeAdvertiser
         try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && currentAdvertisingSet != null) {
-                adv?.stopAdvertisingSet(advertisingSetCallback)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                try {
+                    adv?.stopAdvertisingSet(advertisingSetCallback)
+                } catch (_: Exception) {}
                 currentAdvertisingSet = null
             }
-            adv?.stopAdvertising(legacyAdvertiseCallback)
+            try {
+                adv?.stopAdvertising(legacyAdvertiseCallback)
+            } catch (_: Exception) {}
         } catch (e: Exception) {}
+        lastRequestedAdvPayload = null
         isAdvertising = false
         isAdvertisingCurrently = false
         MeshForegroundService.serviceInstance?.ensureScanning()

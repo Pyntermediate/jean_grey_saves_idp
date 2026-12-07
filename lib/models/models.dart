@@ -20,12 +20,12 @@ enum TransportEngine {
   const TransportEngine(this.label, this.description);
 }
 
-/// Bluetooth Physical Layer Modes (Bluetooth 5.0 Adaptive PHY Switching)
+/// Bluetooth Physical Layer Modes (Bluetooth 5.0 PHY Selection)
 enum BlePhyMode {
-  speed2M('BLE 2M PHY (High Speed - 2 Mbps)', 40.0, 'Best for nearby file/photo transfers (~40m)', 2000, '2.0 Mbps', 1.0, 0.1),
-  standard1M('Standard BLE 1M PHY (1 Mbps)', 130.0, 'Standard BLE - Balanced range/speed (~130m)', 1000, '1.0 Mbps', 0.5, 0.3),
-  leCodedS2('LE Coded S=2 PHY (500 kbps)', 250.0, '2x Range (~250m) - Moderate foliage penetration', 500, '500 kbps', 0.25, 0.6),
-  leCodedS8('LE Coded S=8 PHY (125 kbps)', 420.0, '4x Max Range (~420m) - Emergency SOS max penetration', 125, '125 kbps', 0.06, 1.0);
+  speed2M('High Speed (2M PHY)', 40.0, 'Short-range 2M PHY (~40m)', 2000, '2M PHY', 1.0, 0.1),
+  standard1M('Standard Range (1M PHY)', 130.0, 'Default 1M BLE radio (~130m)', 1000, '1M PHY', 0.5, 0.3),
+  leCodedS2('Long Range (LE Coded PHY)', 250.0, 'Extended range BLE 5 Coded PHY', 500, 'Long Range', 0.25, 0.6),
+  leCodedS8('Long Range (LE Coded PHY)', 420.0, 'Maximum penetration BLE 5 Coded PHY', 125, 'Long Range', 0.06, 1.0);
 
   final String label;
   final double rangeMeters;

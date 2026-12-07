@@ -1,6 +1,6 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
-import 'package:google_fonts/google_fonts.dart';
+import 'package:flutter/services.dart';
 
 import 'screens/real_chat_screen.dart';
 import 'screens/real_emergency_screen.dart';
@@ -10,6 +10,7 @@ import 'screens/splash_screen.dart';
 import 'services/theme_manager.dart';
 import 'services/update_checker.dart';
 import 'widgets/neu_widgets.dart';
+import 'widgets/mesh_readiness_sheet.dart';
 
 import 'package:shared_preferences/shared_preferences.dart';
 import 'services/notification_service.dart';
@@ -27,6 +28,9 @@ void main() async {
   if (isMuleEnabled) {
     NotificationService.instance.startMuleService();
   }
+
+  // Pre-warm BLE Hardware Radio & Scanner on App Launch
+  RealBleService.instance.init();
   
   runApp(const FlareApp());
 }
@@ -93,22 +97,22 @@ class _MainNavigationShellState extends State<MainNavigationShell>
     _NavItemData(
       icon: Icons.chat_bubble_outline_rounded,
       label: 'Messages',
-      activeWidth: 98.0,
+      activeWidth: 108.0,
     ),
     _NavItemData(
       icon: Icons.warning_amber_rounded,
       label: 'SOS',
-      activeWidth: 64.0,
+      activeWidth: 70.0,
     ),
     _NavItemData(
       icon: Icons.hub_outlined,
       label: 'Peers',
-      activeWidth: 74.0,
+      activeWidth: 82.0,
     ),
     _NavItemData(
       icon: Icons.contacts_outlined,
       label: 'Contacts',
-      activeWidth: 94.0,
+      activeWidth: 102.0,
     ),
   ];
 
@@ -129,46 +133,14 @@ class _MainNavigationShellState extends State<MainNavigationShell>
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) {
           UpdateChecker.checkForUpdate(context);
-          _checkBatteryOptimization(context);
+          _checkMeshReadiness(context);
         }
       });
     }
   }
 
-  Future<void> _checkBatteryOptimization(BuildContext context) async {
-    final isIgnored = await NotificationService.instance.isBatteryOptimizationIgnored();
-    if (!isIgnored && mounted) {
-      showDialog(
-        context: context,
-        builder: (ctx) => AlertDialog(
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-          title: const Row(
-            children: [
-              Icon(Icons.bolt, color: Colors.amber, size: 28),
-              SizedBox(width: 8),
-              Expanded(child: Text('24/7 Offline Reception', style: TextStyle(fontSize: 18))),
-            ],
-          ),
-          content: const Text(
-            'To ensure you always receive emergency broadcasts and chat messages when your screen is locked or sleeping, Android requires setting Flare\'s battery usage to "Unrestricted" (Not Optimized).\n\nWould you like to configure this now?',
-            style: TextStyle(fontSize: 14),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx),
-              child: const Text('Later'),
-            ),
-            FilledButton(
-              onPressed: () {
-                Navigator.pop(ctx);
-                NotificationService.instance.requestIgnoreBatteryOptimization();
-              },
-              child: const Text('Enable Unrestricted'),
-            ),
-          ],
-        ),
-      );
-    }
+  Future<void> _checkMeshReadiness(BuildContext context) async {
+    await MeshReadinessSheet.checkAndShowIfNeeded(context);
   }
 
   @override
@@ -192,8 +164,10 @@ class _MainNavigationShellState extends State<MainNavigationShell>
 
     return PopScope(
       canPop: true,
-      child: AuroraBackground(
-        child: Scaffold(
+      child: AnnotatedRegion<SystemUiOverlayStyle>(
+        value: ThemeManager.overlayStyleFor(isDark),
+        child: AuroraBackground(
+          child: Scaffold(
           backgroundColor: Colors.transparent,
           extendBody: true,
           appBar: AppBar(
@@ -212,9 +186,9 @@ class _MainNavigationShellState extends State<MainNavigationShell>
                 const SizedBox(width: 8),
                 Text(
                   'flare',
-                  style: GoogleFonts.outfit(
-                    fontWeight: FontWeight.bold,
-                    fontSize: 17,
+                  style: ThemeManager.displayHeadingStyle(
+                    fontSize: 21,
+                    letterSpacing: 0.9,
                     color: theme.colorScheme.onSurface,
                   ),
                 ),
@@ -268,11 +242,13 @@ class _MainNavigationShellState extends State<MainNavigationShell>
             child: _buildBottomNavigationBar(theme, isDark),
           ),
         ),
+        ),
       ),
     );
   }
 
   Widget _buildBottomNavigationBar(ThemeData theme, bool isDark) {
+    final isAmbient = ThemeManager.instance.isAmbientMode;
     return SafeArea(
       top: false,
       child: Container(
@@ -280,15 +256,19 @@ class _MainNavigationShellState extends State<MainNavigationShell>
         height: 52,
         padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 5),
         decoration: BoxDecoration(
-          color: isDark ? const Color(0xF2121820) : const Color(0xF7FFFFFF),
+          color: isDark
+              ? (isAmbient ? const Color(0xF20D1929) : const Color(0xFA12171E))
+              : const Color(0xF7FFFFFF),
           borderRadius: BorderRadius.circular(24),
           border: Border.all(
-            color: isDark ? const Color(0x1AFFFFFF) : const Color(0xFFE2E8F0),
+            color: isDark
+                ? (isAmbient ? const Color(0x2800F2FE) : const Color(0xFF26303D))
+                : const Color(0xFFE2E8F0),
             width: 1,
           ),
           boxShadow: [
             BoxShadow(
-              color: isDark ? const Color(0x80000000) : const Color(0xFF64748B).withValues(alpha: 0.12),
+              color: isDark ? const Color(0x90000000) : const Color(0xFF64748B).withValues(alpha: 0.12),
               offset: const Offset(0, 4),
               blurRadius: 16,
             ),
@@ -342,10 +322,14 @@ class _MainNavigationShellState extends State<MainNavigationShell>
                       width: currentWidth,
                       child: Container(
                         decoration: BoxDecoration(
-                          color: isDark ? const Color(0xCC182434) : const Color(0xFFFFFFFF),
+                          color: isDark
+                              ? (isAmbient ? const Color(0xCC182434) : const Color(0xFF222B38))
+                              : const Color(0xFFFFFFFF),
                           borderRadius: BorderRadius.circular(16),
                           border: Border.all(
-                            color: isDark ? const Color(0x38FFFFFF) : theme.colorScheme.outline.withValues(alpha: 0.35),
+                            color: isDark
+                                ? (isAmbient ? const Color(0x3800F2FE) : const Color(0xFF3A475A))
+                                : theme.colorScheme.outline.withValues(alpha: 0.35),
                             width: 1,
                           ),
                           boxShadow: [
@@ -387,8 +371,8 @@ class _MainNavigationShellState extends State<MainNavigationShell>
                       final weight = (1.0 - diff).clamp(0.0, 1.0);
 
                       final iconColor = Color.lerp(
-                        isDark ? ThemeManager.darkTextMuted : ThemeManager.lightTextMuted,
-                        isDark ? Colors.white : theme.colorScheme.onSurface,
+                        isDark ? const Color(0xFF7D8B9D) : ThemeManager.lightTextMuted,
+                        isDark ? ThemeManager.darkText : theme.colorScheme.onSurface,
                         weight,
                       )!;
 
@@ -434,9 +418,9 @@ class _MainNavigationShellState extends State<MainNavigationShell>
                                             padding: const EdgeInsets.only(left: 4),
                                             child: Text(
                                               item.label,
-                                              style: GoogleFonts.outfit(
+                                              style: ThemeManager.displayHeadingStyle(
                                                 fontSize: 12,
-                                                fontWeight: FontWeight.bold,
+                                                letterSpacing: 0.3,
                                                 color: iconColor,
                                               ),
                                               maxLines: 1,

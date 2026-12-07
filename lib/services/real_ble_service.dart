@@ -81,6 +81,9 @@ class RealPeerNode {
   final double? lat;
   final double? lng;
   final int packetCount;
+  final bool isTwoWayVerified;
+  final DateTime? lastTwoWayVerifiedTime;
+  final DateTime? lastCodedSeen;
 
   RealPeerNode({
     required this.senderHash,
@@ -91,7 +94,15 @@ class RealPeerNode {
     this.lat,
     this.lng,
     this.packetCount = 1,
+    this.isTwoWayVerified = false,
+    this.lastTwoWayVerifiedTime,
+    this.lastCodedSeen,
   });
+
+  bool get isTwoWayReady {
+    if (!isTwoWayVerified || lastTwoWayVerifiedTime == null) return false;
+    return DateTime.now().difference(lastTwoWayVerifiedTime!).inSeconds <= 30;
+  }
 
   String get transmissionSpeedLabel => phyMode.speedLabel;
   int get transmissionSpeedKbps => phyMode.speedKbps;
@@ -113,6 +124,9 @@ class RealBleService {
   static const EventChannel _packetEventChannel = EventChannel('com.example.flare/packet_stream');
   static const EventChannel _statusEventChannel = EventChannel('com.example.flare/status_stream');
 
+  /// Initial TTL = 8 allows up to 7 intermediate relay hops from the original sender (TTL 8 -> 1)
+  static const int defaultMeshTtl = 8;
+
   // Notify UI when local messages are added to SharedPreferences
   
   // Notify UI when local messages are added to SharedPreferences
@@ -120,6 +134,32 @@ class RealBleService {
 
   // Fragment Buffers for incoming chopped messages
   final Map<int, Map<int, Uint8List>> _fragmentBuffers = {};
+  final Map<int, int> _fragmentMinTtl = {};
+  final Map<int, bool> _fragmentCodedPhy = {};
+
+  // Verified peer public keys (senderHash -> PUB_KEY_<16HEX>) & pending ciphertexts awaiting 0x4B key sync
+  final Map<int, String> _knownPeerPubKeys = {};
+  final Map<String, ({int senderHash, Uint8List cipherBytes})> _pendingCiphertexts = {};
+  final Map<int, Completer<String?>> _pendingKeyWaiters = {};
+  final Map<int, DateTime> _lastKeyHandshakeSent = {};
+
+  // Deterministic tracking of packets actively transmitting on local BLE radio hardware
+  final Set<String> _activeTxPacketIds = {};
+  final _activeTxController = StreamController<Set<String>>.broadcast();
+  Stream<Set<String>> get activeTxStream => _activeTxController.stream;
+  bool isActivelyTransmitting(String packetId) => _activeTxPacketIds.contains(packetId);
+
+  void _markTxStart(String packetId) {
+    if (_activeTxPacketIds.add(packetId)) {
+      _activeTxController.add(Set<String>.unmodifiable(_activeTxPacketIds));
+    }
+  }
+
+  void _markTxEnd(String packetId) {
+    if (_activeTxPacketIds.remove(packetId)) {
+      _activeTxController.add(Set<String>.unmodifiable(_activeTxPacketIds));
+    }
+  }
 
 
   bool _isInitialized = false;
@@ -144,7 +184,25 @@ class RealBleService {
   };
   Map<String, dynamic> get hardwareCapabilities => _hardwareCapabilities;
 
+  /// True strictly when the device's Bluetooth controller genuinely supports BLE 5 LE Coded PHY + Extended Advertising
+  bool get isCodedPhyReady =>
+      _hardwareCapabilities['isLeCodedPhySupported'] == true &&
+      _hardwareCapabilities['isExtendedAdvertisingSupported'] == true;
+
   BlePhyMode activePhyMode = BlePhyMode.standard1M;
+
+  Future<bool> setLongRangeMode(bool enabled) async {
+    if (enabled && !isCodedPhyReady) {
+      activePhyMode = BlePhyMode.standard1M;
+      return false;
+    }
+    activePhyMode = enabled ? BlePhyMode.leCodedS8 : BlePhyMode.standard1M;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool('flare_long_range_chat', enabled && isCodedPhyReady);
+    } catch (_) {}
+    return activePhyMode == BlePhyMode.leCodedS8;
+  }
 
   final List<RealBlePacket> _receivedPackets = [];
   final Map<String, RealPeerNode> _discoveredPeers = {};
@@ -210,9 +268,12 @@ class RealBleService {
         _hardwareCapabilities = Map<String, dynamic>.from(caps);
       }
 
-      // 3. Fallback PHY if device hardware does not support LE Coded PHY
-      if (_hardwareCapabilities['isLeCodedPhySupported'] != true) {
+      // 3. Hydrate saved Long Range preference strictly if hardware supports LE Coded PHY + Extended Advertising
+      if (!isCodedPhyReady) {
         activePhyMode = BlePhyMode.standard1M;
+      } else {
+        final savedLr = prefs.getBool('flare_long_range_chat') ?? false;
+        activePhyMode = savedLr ? BlePhyMode.leCodedS8 : BlePhyMode.standard1M;
       }
 
       // 4. Setup Native Event Channels
@@ -233,7 +294,8 @@ class RealBleService {
         await replayPendingBackgroundPackets();
       });
 
-      // 6. Rehydrate discovered peers from persistent cache (saved by native service or previous session)
+      // 6. Rehydrate discovered peers & cached peer public keys from persistent storage
+      await _hydrateKnownPeerPubKeys();
       await reloadNearbyPeersCache();
 
       _isInitialized = true;
@@ -259,15 +321,29 @@ class RealBleService {
     return 0x1fffffff & (hash + ((0x00003fff & hash) << 15));
   }
 
+  bool _isWifiDirectActive = false;
+
+  /// Temporarily pause/resume BLE presence heartbeat during active Wi-Fi Direct transfers
+  /// to prevent 2.4 GHz combo-radio contention.
+  void setWifiDirectActive(bool active) {
+    _isWifiDirectActive = active;
+    if (active) {
+      _heartbeatTimer?.cancel();
+    } else {
+      startHeartbeat();
+    }
+  }
+
   /// Periodic Presence Heartbeat is managed continuously in hardware silicon by native MeshForegroundService
   void startHeartbeat() {
     _heartbeatTimer?.cancel();
+    if (_isWifiDirectActive) return;
     try {
       _methodChannel.invokeMethod('startPresenceHeartbeat');
     } catch (_) {}
     // Periodic watchdog to ensure presence beacon stays fresh across deep sleep or long sessions
     _heartbeatTimer = Timer.periodic(const Duration(seconds: 12), (_) {
-      if (!_isBroadcasting && !_isEmergencySosBroadcasting) {
+      if (!_isBroadcasting && !_isEmergencySosBroadcasting && !_isWifiDirectActive) {
         try {
           _methodChannel.invokeMethod('startPresenceHeartbeat');
         } catch (_) {}
@@ -278,6 +354,338 @@ class RealBleService {
   void stopHeartbeat() {
     _heartbeatTimer?.cancel();
     _heartbeatTimer = null;
+  }
+
+  /// Sets active chat target peer hash so presence beacons prioritize echoing this peer,
+  /// and proactively exchanges real public keys if the peer is unknown or uses a placeholder key.
+  Future<void> setActiveChatTarget(int peerHash) async {
+    try {
+      await _methodChannel.invokeMethod('setActiveChatTarget', {'peerHash': peerHash});
+    } catch (_) {}
+    if (peerHash != 0 && resolveRealPeerPubKey(peerHash) == null) {
+      requestPeerPublicKeyIfNeeded(peerHash);
+    }
+  }
+
+  Future<void> _hydrateKnownPeerPubKeys() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      for (final c in ContactVault.contacts) {
+        if (!ContactVault.isSyntheticKey(c.publicKey)) {
+          final h = ContactVault.getContactHash(c);
+          if (h != 0) _knownPeerPubKeys[h] = c.publicKey.trim().toUpperCase();
+        }
+      }
+      for (final key in prefs.getKeys()) {
+        if (key.startsWith('unknown_pubkey_')) {
+          final h = int.tryParse(key.substring('unknown_pubkey_'.length)) ?? 0;
+          final val = prefs.getString(key);
+          if (h != 0 && val != null && !ContactVault.isSyntheticKey(val)) {
+            final normalized = val.startsWith('PUB_KEY_') ? val.toUpperCase() : 'PUB_KEY_${val.toUpperCase()}';
+            _knownPeerPubKeys[h] = normalized;
+            await ContactVault.upgradeContactKeyForHash(h, normalized);
+          }
+        }
+      }
+      final rawStashed = prefs.getString('flare_pending_ciphers');
+      if (rawStashed != null && rawStashed.isNotEmpty) {
+        try {
+          final Map<String, dynamic> decoded = jsonDecode(rawStashed);
+          decoded.forEach((pktId, entry) {
+            if (entry is Map) {
+              final h = (entry['h'] as num?)?.toInt() ?? 0;
+              final b64 = entry['b']?.toString() ?? '';
+              if (h != 0 && b64.isNotEmpty) {
+                _pendingCiphertexts[pktId] = (senderHash: h, cipherBytes: base64Decode(b64));
+              }
+            }
+          });
+        } catch (_) {}
+      }
+    } catch (_) {}
+  }
+
+  void _stashPendingCiphertext(String packetId, int senderHash, Uint8List cipherBytes) {
+    if (senderHash == 0 || cipherBytes.isEmpty) return;
+    _pendingCiphertexts[packetId] = (senderHash: senderHash, cipherBytes: Uint8List.fromList(cipherBytes));
+    while (_pendingCiphertexts.length > 60) {
+      _pendingCiphertexts.remove(_pendingCiphertexts.keys.first);
+    }
+    Future.microtask(() async {
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        final serializable = <String, Map<String, dynamic>>{};
+        _pendingCiphertexts.forEach((k, v) {
+          serializable[k] = {'h': v.senderHash, 'b': base64Encode(v.cipherBytes)};
+        });
+        await prefs.setString('flare_pending_ciphers', jsonEncode(serializable));
+      } catch (_) {}
+    });
+  }
+
+  /// Resolves a verified (non-synthetic) 16-hex public key for [peerHash], or null if not yet exchanged
+  String? resolveRealPeerPubKey(int peerHash) {
+    if (peerHash == 0) return null;
+    for (final c in ContactVault.contacts) {
+      if (ContactVault.matchesSender(c, peerHash) && !ContactVault.isSyntheticKey(c.publicKey)) {
+        return c.publicKey.trim().toUpperCase();
+      }
+    }
+    final cached = _knownPeerPubKeys[peerHash];
+    if (cached != null && !ContactVault.isSyntheticKey(cached)) {
+      return cached;
+    }
+    return null;
+  }
+
+  /// Silently transmits a 17-byte Format 0x4B Public-Key Handshake frame (subType 1 = Request+MyKey, 2 = Reply+MyKey)
+  Future<void> sendKeyExchangePacket({required int targetHash, required int subType}) async {
+    if (targetHash == 0 || _isEmergencySosBroadcasting || _isWifiDirectActive) return;
+    final myPubKey = ContactVault.myKeyPair['publicKey'];
+    if (myPubKey == null || myPubKey.isEmpty) return;
+    final cleanHex = myPubKey.replaceAll('PUB_KEY_', '').trim().toUpperCase();
+    if (cleanHex.length != 16) return;
+    final myHash = consistentHash(myPubKey) & 0xFFFF;
+    if (myHash == 0 || myHash == targetHash) return;
+
+    final keyBytes = hexToBytes(cleanHex);
+    if (keyBytes.length != 8) return;
+
+    final bd = ByteData(17);
+    bd.setUint8(0, 0x52); // 'R'
+    bd.setUint8(1, 0x51); // 'Q'
+    bd.setUint8(2, 0x4B); // 'K' = Public Key Handshake
+    bd.setUint8(3, subType & 0xFF);
+    bd.setUint8(4, defaultMeshTtl); // TTL = 8 (up to 7 relay hops)
+    bd.setUint16(5, myHash, Endian.big);
+    bd.setUint16(7, targetHash & 0xFFFF, Endian.big);
+    for (int i = 0; i < 8; i++) {
+      bd.setUint8(9 + i, keyBytes[i]);
+    }
+
+    final frame = bd.buffer.asUint8List();
+    final useCoded = activePhyMode == BlePhyMode.leCodedS8 && isCodedPhyReady;
+    final phyString = useCoded ? 'leCodedS8' : 'standard1M';
+    final holdMs = useCoded ? 950 : 650;
+    _heartbeatTimer?.cancel();
+    final sessionId = ++_broadcastSessionId;
+    _activeBroadcastingBytes = frame;
+    _isBroadcasting = true;
+    _broadcastStartTime = DateTime.now();
+
+    try {
+      await _methodChannel.invokeMethod<bool>('startAdvertising', {
+        'payload': frame,
+        'phyMode': phyString,
+      });
+    } catch (_) {}
+
+    Future.delayed(Duration(milliseconds: holdMs), () async {
+      if (_broadcastSessionId == sessionId && !_isEmergencySosBroadcasting) {
+        await stopBroadcasting();
+      }
+    });
+  }
+
+  void requestPeerPublicKeyIfNeeded(int peerHash) {
+    if (peerHash == 0 || resolveRealPeerPubKey(peerHash) != null) return;
+    if (_isBroadcasting || _isEmergencySosBroadcasting || _isWifiDirectActive) return;
+    final now = DateTime.now();
+    final last = _lastKeyHandshakeSent[peerHash];
+    if (last != null && now.difference(last).inMilliseconds < 3000) return;
+    _lastKeyHandshakeSent[peerHash] = now;
+    sendKeyExchangePacket(targetHash: peerHash, subType: 1);
+  }
+
+  /// Ensures we have [peerHash]'s real public key (waiting up to [timeoutMs] for 0x4B reply if needed)
+  Future<String?> ensurePeerPublicKey(int peerHash, {int timeoutMs = 700}) async {
+    if (peerHash == 0) return null;
+    await _hydrateKnownPeerPubKeys();
+    final existing = resolveRealPeerPubKey(peerHash);
+    if (existing != null) return existing;
+
+    var waiter = _pendingKeyWaiters[peerHash];
+    if (waiter == null || waiter.isCompleted) {
+      waiter = Completer<String?>();
+      _pendingKeyWaiters[peerHash] = waiter;
+    }
+
+    _lastKeyHandshakeSent[peerHash] = DateTime.now();
+    await sendKeyExchangePacket(targetHash: peerHash, subType: 1);
+
+    try {
+      return await waiter.future.timeout(Duration(milliseconds: timeoutMs), onTimeout: () => null);
+    } catch (_) {
+      return resolveRealPeerPubKey(peerHash);
+    }
+  }
+
+  bool _isCleanUtf8Text(Uint8List bytes) {
+    if (bytes.isEmpty) return true;
+    try {
+      final decoded = utf8.decode(bytes, allowMalformed: false);
+      for (final rune in decoded.runes) {
+        if ((rune < 0x20 && rune != 0x09 && rune != 0x0A && rune != 0x0D) ||
+            (rune >= 0x7F && rune <= 0x9F) ||
+            rune == 0xFFFD) {
+          return false;
+        }
+      }
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Decrypts [cipherBytes] using verified [senderRealKey] + [myPubKey], or tagged symmetric hash fallback
+  String? _tryDecryptWithAllCandidates({
+    required Uint8List cipherBytes,
+    required String myPubKey,
+    required int myHash,
+    required int senderHash,
+    String? senderRealKey,
+  }) {
+    if (senderRealKey != null && !ContactVault.isSyntheticKey(senderRealKey)) {
+      try {
+        final dec = CryptoEngine.decryptBytes(
+          cipherBytes: cipherBytes,
+          recipientPubKey: myPubKey,
+          senderPubKey: senderRealKey,
+        );
+        if (_isCleanUtf8Text(dec)) {
+          final text = utf8.decode(dec, allowMalformed: false);
+          return text.startsWith('~|') ? text.substring(2) : text;
+        }
+      } catch (_) {}
+    }
+
+    // Tagged symmetric hash-bound fallback ('~|' magic prefix prevents random ASCII false positives on short texts)
+    try {
+      final dec = CryptoEngine.decryptBytes(
+        cipherBytes: cipherBytes,
+        recipientPubKey: ContactVault.generateKeyForHash(myHash),
+        senderPubKey: ContactVault.generateKeyForHash(senderHash),
+      );
+      if (dec.length >= 2 && dec[0] == 0x7E && dec[1] == 0x7C && _isCleanUtf8Text(dec)) {
+        return utf8.decode(dec.sublist(2), allowMalformed: false);
+      }
+    } catch (_) {}
+
+    return null;
+  }
+
+  /// Decrypts any stashed ciphertexts from [senderHash] across saved chat histories once the contact is trusted/upgraded
+  Future<bool> decryptStashedMessagesForPeer(int senderHash, {String? explicitPeerKey}) async {
+    if (senderHash == 0) return false;
+    await _hydrateKnownPeerPubKeys();
+    final myPubKey = ContactVault.myKeyPair['publicKey'];
+    final peerKey = (explicitPeerKey != null && !ContactVault.isSyntheticKey(explicitPeerKey))
+        ? explicitPeerKey
+        : resolveRealPeerPubKey(senderHash);
+    if (myPubKey == null || peerKey == null || _pendingCiphertexts.isEmpty) return false;
+
+    final myHash = consistentHash(myPubKey) & 0xFFFF;
+    final matchingPacketIds = _pendingCiphertexts.entries
+        .where((e) => e.value.senderHash == senderHash)
+        .map((e) => e.key)
+        .toList();
+    if (matchingPacketIds.isEmpty) return false;
+
+    final decryptedByPacketId = <String, String>{};
+    for (final pktId in matchingPacketIds) {
+      final entry = _pendingCiphertexts[pktId];
+      if (entry == null) continue;
+      final cleanText = _tryDecryptWithAllCandidates(
+        cipherBytes: entry.cipherBytes,
+        myPubKey: myPubKey,
+        myHash: myHash,
+        senderHash: senderHash,
+        senderRealKey: peerKey,
+      );
+      if (cleanText != null) {
+        _pendingCiphertexts.remove(pktId);
+        var stripped = cleanText;
+        if (stripped.startsWith('CHAT|')) stripped = stripped.substring(5);
+        if (stripped.startsWith('SOS|')) stripped = stripped.substring(4);
+        decryptedByPacketId[pktId] = stripped;
+      }
+    }
+
+    if (decryptedByPacketId.isEmpty) return false;
+
+    bool anyHistoryUpdated = false;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final chatKeys = prefs.getKeys().where((k) => k.startsWith('chat_')).toList();
+      for (final key in chatKeys) {
+        final list = prefs.getStringList(key) ?? [];
+        bool changed = false;
+        final updatedList = list.map((rawJson) {
+          try {
+            final map = jsonDecode(rawJson);
+            final id = map['id']?.toString() ?? '';
+            if (decryptedByPacketId.containsKey(id)) {
+              map['text'] = decryptedByPacketId[id];
+              changed = true;
+              return jsonEncode(map);
+            }
+          } catch (_) {}
+          return rawJson;
+        }).toList();
+        if (changed) {
+          await prefs.setStringList(key, updatedList);
+          anyHistoryUpdated = true;
+        }
+      }
+
+      final serializable = <String, Map<String, dynamic>>{};
+      _pendingCiphertexts.forEach((k, v) {
+        serializable[k] = {'h': v.senderHash, 'b': base64Encode(v.cipherBytes)};
+      });
+      await prefs.setString('flare_pending_ciphers', jsonEncode(serializable));
+
+      if (anyHistoryUpdated) {
+        messageHistoryNotifier.add(null);
+      }
+    } catch (_) {}
+    return anyHistoryUpdated;
+  }
+
+  Future<void> _onPeerRealKeyDiscovered(int senderHash, String realPubKey, {required bool shouldReply}) async {
+    if (senderHash == 0 || ContactVault.isSyntheticKey(realPubKey)) return;
+    final normalized = realPubKey.startsWith('PUB_KEY_')
+        ? realPubKey.trim().toUpperCase()
+        : 'PUB_KEY_${realPubKey.trim().toUpperCase()}';
+    if ((consistentHash(normalized) & 0xFFFF) != (senderHash & 0xFFFF)) return;
+
+    _knownPeerPubKeys[senderHash] = normalized;
+    final waiter = _pendingKeyWaiters.remove(senderHash);
+    if (waiter != null && !waiter.isCompleted) {
+      waiter.complete(normalized);
+    }
+
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString('unknown_pubkey_$senderHash', normalized);
+      final isSavedContact = ContactVault.contacts.any((c) => ContactVault.matchesSender(c, senderHash));
+      if (isSavedContact) {
+        await ContactVault.upgradeContactKeyForHash(senderHash, normalized);
+        await decryptStashedMessagesForPeer(senderHash, explicitPeerKey: normalized);
+      }
+    } catch (_) {}
+
+    if (shouldReply) {
+      final now = DateTime.now();
+      final last = _lastKeyHandshakeSent[senderHash];
+      if (last == null || now.difference(last).inMilliseconds >= 2500) {
+        _lastKeyHandshakeSent[senderHash] = now;
+        Future.delayed(const Duration(milliseconds: 120), () {
+          if (!_isEmergencySosBroadcasting && !_isWifiDirectActive) {
+            sendKeyExchangePacket(targetHash: senderHash, subType: 2);
+          }
+        });
+      }
+    }
   }
 
   DateTime? _lastPeerPersistTime;
@@ -296,6 +704,10 @@ class RealBleService {
           'lastSeen': p.lastSeen.millisecondsSinceEpoch,
           'deviceAddress': p.deviceAddress,
           'packetCount': p.packetCount,
+          'isTwoWayVerified': p.isTwoWayVerified,
+          'lastTwoWayVerifiedTime': p.lastTwoWayVerifiedTime?.millisecondsSinceEpoch,
+          'isCodedPhy': p.phyMode == BlePhyMode.leCodedS8,
+          'lastCodedSeen': p.lastCodedSeen?.millisecondsSinceEpoch,
         }).toList();
         final jsonStr = jsonEncode(list);
         await prefs.setString('flare_nearby_peers_cache', jsonStr);
@@ -318,6 +730,8 @@ class RealBleService {
         'lastSeen': p.lastSeen.millisecondsSinceEpoch,
         'deviceAddress': p.deviceAddress,
         'packetCount': p.packetCount,
+        'isTwoWayVerified': p.isTwoWayVerified,
+        'lastTwoWayVerifiedTime': p.lastTwoWayVerifiedTime?.millisecondsSinceEpoch,
       }).toList();
       final jsonStr = jsonEncode(list);
       await prefs.setString('flare_nearby_peers_cache', jsonStr);
@@ -347,6 +761,8 @@ class RealBleService {
         'lastSeen': p.lastSeen.millisecondsSinceEpoch,
         'deviceAddress': p.deviceAddress,
         'packetCount': p.packetCount,
+        'isTwoWayVerified': p.isTwoWayVerified,
+        'lastTwoWayVerifiedTime': p.lastTwoWayVerifiedTime?.millisecondsSinceEpoch,
       }).toList();
       final jsonStr = jsonEncode(list);
       await prefs.setString('flare_nearby_peers_cache', jsonStr);
@@ -373,53 +789,70 @@ class RealBleService {
     final myPubKey = ContactVault.myKeyPair['publicKey'];
     final myHash = myPubKey != null ? consistentHash(myPubKey) & 0xFFFF : 0;
 
-    int recipientHash = 0;
-    String? targetPubKey;
-    if (mode == MessageMode.privateE2ee && targetContactId != null) {
-      final c = ContactVault.getById(targetContactId);
-      if (c != null) {
-        recipientHash = ContactVault.getContactHash(c);
-        targetPubKey = c.publicKey;
-      } else if (targetContactId.startsWith('peer_')) {
-        final pHash = int.tryParse(targetContactId.substring(5)) ?? 0;
-        recipientHash = pHash;
-        try {
-          final prefs = await SharedPreferences.getInstance();
-          targetPubKey = prefs.getString('unknown_pubkey_$pHash');
-          if (targetPubKey == null || targetPubKey.isEmpty) {
-            targetPubKey = ContactVault.generateKeyForHash(pHash);
-          }
-        } catch (_) {}
-      }
-    }
-
-    Uint8List payloadBytes;
-    if (mode == MessageMode.privateE2ee && targetPubKey != null && myPubKey != null) {
-      final rawBytes = Uint8List.fromList(utf8.encode(text));
-      payloadBytes = CryptoEngine.encryptBytes(
-        rawBytes: rawBytes,
-        recipientPubKey: targetPubKey,
-        senderPubKey: myPubKey,
-      );
-    } else {
-      payloadBytes = Uint8List.fromList(utf8.encode(text));
-    }
-
     final randomInt = (DateTime.now().microsecondsSinceEpoch ^ (text.hashCode)) & 0xFFFF;
     final msgId = customMsgId ?? (randomInt == 0 ? 1 : randomInt);
     final packetId = 'PKT_${msgId}_$myHash';
+    _markTxStart(packetId);
 
-    final phyString = (phy == BlePhyMode.leCodedS8 || phy == BlePhyMode.leCodedS2) ? 'leCodedS8' : 'standard1M';
+    int recipientHash = 0;
+    String? targetPubKey;
+    Uint8List payloadBytes;
+    try {
+      if (mode == MessageMode.privateE2ee && targetContactId != null) {
+        final c = ContactVault.getById(targetContactId);
+        if (c != null) {
+          recipientHash = ContactVault.getContactHash(c);
+          targetPubKey = resolveRealPeerPubKey(recipientHash);
+        } else if (targetContactId.startsWith('peer_')) {
+          final pHash = int.tryParse(targetContactId.substring(5)) ?? 0;
+          recipientHash = pHash;
+          targetPubKey = resolveRealPeerPubKey(pHash);
+        }
 
-    // 1. Single-Frame Packet: fits in <= 24 bytes legacy advertisement (zero scan response needed!)
-    if (payloadBytes.length <= 12) {
+        // If recipient's real public key is not yet exchanged, perform fast 0x4B handshake first
+        if (recipientHash != 0 && targetPubKey == null) {
+          targetPubKey = await ensurePeerPublicKey(recipientHash, timeoutMs: 950);
+        }
+      }
+
+      if (mode == MessageMode.privateE2ee && recipientHash != 0 && myPubKey != null) {
+        if (targetPubKey != null && !ContactVault.isSyntheticKey(targetPubKey)) {
+          final rawBytes = Uint8List.fromList(utf8.encode(text));
+          payloadBytes = CryptoEngine.encryptBytes(
+            rawBytes: rawBytes,
+            recipientPubKey: targetPubKey,
+            senderPubKey: myPubKey,
+          );
+        } else {
+          // Tagged symmetric hash-bound fallback when peer's full key hasn't arrived yet so both sides still match
+          final taggedBytes = Uint8List.fromList(utf8.encode('~|$text'));
+          payloadBytes = CryptoEngine.encryptBytes(
+            rawBytes: taggedBytes,
+            recipientPubKey: ContactVault.generateKeyForHash(recipientHash),
+            senderPubKey: ContactVault.generateKeyForHash(myHash),
+          );
+        }
+      } else {
+        payloadBytes = Uint8List.fromList(utf8.encode(text));
+      }
+    } catch (e) {
+      _markTxEnd(packetId);
+      rethrow;
+    }
+
+    final bool useCoded = (phy == BlePhyMode.leCodedS8 || phy == BlePhyMode.leCodedS2) && isCodedPhyReady;
+    final phyString = useCoded ? 'leCodedS8' : 'standard1M';
+    final maxSingleFrameBytes = useCoded ? 160 : 12;
+
+    // 1. Single-Frame Packet: <= 12B on Legacy 1M, or <= 160B in a single atomic Extended Advertisement on LE Coded PHY
+    if (payloadBytes.length <= maxSingleFrameBytes) {
       final packet = ByteData(12 + payloadBytes.length);
       packet.setUint8(0, 0x52); // 'R'
       packet.setUint8(1, 0x51); // 'Q'
       packet.setUint8(2, 0x4D); // 'M' = Mesh Chat Packet
       packet.setUint8(3, mode.index);
       packet.setUint16(4, msgId, Endian.big);
-      packet.setUint8(6, 3); // TTL = 3
+      packet.setUint8(6, defaultMeshTtl); // TTL = 8 (up to 7 relay hops)
       packet.setUint16(7, myHash, Endian.big);
       packet.setUint16(9, recipientHash, Endian.big);
       packet.setUint8(11, payloadBytes.length);
@@ -432,6 +865,7 @@ class RealBleService {
       _activeBroadcastingBytes = frame;
       _isBroadcasting = true;
       _broadcastStartTime = DateTime.now();
+      _markTxStart(packetId);
 
       await _methodChannel.invokeMethod<bool>('startAdvertising', {
         'payload': frame,
@@ -440,10 +874,13 @@ class RealBleService {
 
       // Listen for early delivery ACK to stop broadcasting immediately once received (for private chats)
       StreamSubscription? ackSub;
+      bool ackReceived = false;
       if (mode == MessageMode.privateE2ee) {
         ackSub = packetStream.listen((pkt) {
           if (pkt.decryptedPayload == '__ACK__:$msgId' || pkt.rawPayload == '__ACK__:$msgId') {
+            ackReceived = true;
             ackSub?.cancel();
+            _markTxEnd(packetId);
             if (_broadcastSessionId == sessionId && !_isEmergencySosBroadcasting) {
               stopBroadcasting();
             }
@@ -451,21 +888,36 @@ class RealBleService {
         });
       }
 
-      // Continuous broadcast: 6.0s for private chat (guarantees receiver captures under Android 8 duty cycle), 2.8s for public chat
-      final broadcastDuration = (mode == MessageMode.privateE2ee) ? 6000 : 2800;
-      Future.delayed(Duration(milliseconds: broadcastDuration), () {
-        ackSub?.cancel();
-        if (_broadcastSessionId == sessionId && !_isEmergencySosBroadcasting) {
-          stopBroadcasting();
+      // Multi-burst adaptive transmission loop: ensures 100% hits when link is ready
+      () async {
+        try {
+          final maxBursts = (mode == MessageMode.privateE2ee) ? 3 : 1;
+          final burstWindowMs = useCoded
+              ? ((mode == MessageMode.privateE2ee) ? 2200 : 3000)
+              : ((mode == MessageMode.privateE2ee) ? 1800 : 2500);
+          for (int burst = 0; burst < maxBursts; burst++) {
+            if (ackReceived || _broadcastSessionId != sessionId || _isEmergencySosBroadcasting) break;
+            await _methodChannel.invokeMethod<bool>('startAdvertising', {
+              'payload': frame,
+              'phyMode': phyString,
+            });
+            await Future.delayed(Duration(milliseconds: burstWindowMs));
+          }
+        } finally {
+          ackSub?.cancel();
+          _markTxEnd(packetId);
+          if (_broadcastSessionId == sessionId && !_isEmergencySosBroadcasting) {
+            await stopBroadcasting();
+          }
         }
-      });
+      }();
 
       return packetId;
     }
 
-    // 2. Fragmented Packet: for text > 12 bytes (12-byte slices fit 100% in chunk1 with zero scan response)
+    // 2. Fragmented Packet: for text exceeding single-frame capacity
     final chunks = <Uint8List>[];
-    const sliceSize = 12;
+    final sliceSize = useCoded ? 80 : 12;
     int totalChunks = (payloadBytes.length / sliceSize).ceil();
     if (totalChunks > 255) totalChunks = 255;
 
@@ -478,7 +930,7 @@ class RealBleService {
       buffer.setUint8(0, 0x52); // 'R'
       buffer.setUint8(1, 0x51); // 'Q'
       buffer.setUint8(2, 0xFE); // 0xFE = Fragmented frame
-      buffer.setUint8(3, mode.index);
+      buffer.setUint8(3, (defaultMeshTtl << 4) | (mode.index & 0x0F)); // Upper nibble = TTL(8), lower nibble = mode
       buffer.setUint16(4, msgId, Endian.big);
       buffer.setUint8(6, totalChunks);
       buffer.setUint8(7, i); // chunk index
@@ -493,12 +945,16 @@ class RealBleService {
     final sessionId = ++_broadcastSessionId;
     _isBroadcasting = true;
     _broadcastStartTime = DateTime.now();
+    _markTxStart(packetId);
 
     StreamSubscription? ackSub;
+    bool ackReceived = false;
     if (mode == MessageMode.privateE2ee) {
       ackSub = packetStream.listen((pkt) {
         if (pkt.decryptedPayload == '__ACK__:$msgId' || pkt.rawPayload == '__ACK__:$msgId') {
+          ackReceived = true;
           ackSub?.cancel();
+          _markTxEnd(packetId);
           if (_broadcastSessionId == sessionId && !_isEmergencySosBroadcasting) {
             stopBroadcasting();
           }
@@ -506,25 +962,39 @@ class RealBleService {
       });
     }
 
-    // Cycle through fragments 5 times with 350ms delay per fragment (spans Android 8 duty cycle, cancels early on ACK)
+    // Fragment cycling with adaptive multi-burst retries
     () async {
-      for (int cycle = 0; cycle < 5; cycle++) {
-        for (final chunk in chunks) {
-          if (_broadcastSessionId != sessionId || _isEmergencySosBroadcasting) {
-            ackSub?.cancel();
-            return;
+      try {
+        final fragmentDelayMs = useCoded ? 220 : 130;
+        final maxBursts = (mode == MessageMode.privateE2ee) ? 3 : 1;
+        final cyclesPerBurst = useCoded ? 3 : 4;
+
+        for (int burst = 0; burst < maxBursts; burst++) {
+          if (ackReceived || _broadcastSessionId != sessionId || _isEmergencySosBroadcasting) break;
+
+          for (int cycle = 0; cycle < cyclesPerBurst; cycle++) {
+            for (final chunk in chunks) {
+              if (ackReceived || _broadcastSessionId != sessionId || _isEmergencySosBroadcasting) {
+                return;
+              }
+              _activeBroadcastingBytes = chunk;
+              await _methodChannel.invokeMethod<bool>('startAdvertising', {
+                'payload': chunk,
+                'phyMode': phyString,
+              });
+              await Future.delayed(Duration(milliseconds: fragmentDelayMs));
+            }
           }
-          _activeBroadcastingBytes = chunk;
-          await _methodChannel.invokeMethod<bool>('startAdvertising', {
-            'payload': chunk,
-            'phyMode': phyString,
-          });
-          await Future.delayed(const Duration(milliseconds: 350));
+          if (burst < maxBursts - 1 && !ackReceived) {
+            await Future.delayed(const Duration(milliseconds: 100));
+          }
         }
-      }
-      ackSub?.cancel();
-      if (_broadcastSessionId == sessionId && !_isEmergencySosBroadcasting) {
-        await stopBroadcasting();
+      } finally {
+        ackSub?.cancel();
+        _markTxEnd(packetId);
+        if (_broadcastSessionId == sessionId && !_isEmergencySosBroadcasting) {
+          await stopBroadcasting();
+        }
       }
     }();
 
@@ -535,6 +1005,7 @@ class RealBleService {
   Future<void> sendDeliveryAck({
     required int targetRecipientHash,
     required int msgId,
+    int forwardHops = 0,
     BlePhyMode phy = BlePhyMode.standard1M,
   }) async {
     final myPubKey = ContactVault.myKeyPair['publicKey'];
@@ -544,13 +1015,15 @@ class RealBleService {
     packet.setUint8(0, 0x52); // 'R'
     packet.setUint8(1, 0x51); // 'Q'
     packet.setUint8(2, 0x41); // 'A' = Dedicated Delivery ACK Frame!
-    packet.setUint8(3, 3);    // TTL = 3 (so mules can relay it!)
+    packet.setUint8(3, ((forwardHops.clamp(0, 15)) << 4) | defaultMeshTtl); // Upper nibble = verified forwardHops, lower = TTL(8)
     packet.setUint16(4, msgId, Endian.big);
     packet.setUint16(6, myHash, Endian.big);
     packet.setUint16(8, targetRecipientHash & 0xFFFF, Endian.big);
 
     final frame = packet.buffer.asUint8List();
-    final phyString = (phy == BlePhyMode.leCodedS8 || phy == BlePhyMode.leCodedS2) ? 'leCodedS8' : 'standard1M';
+    final useCoded = (phy == BlePhyMode.leCodedS8 || phy == BlePhyMode.leCodedS2) && isCodedPhyReady;
+    final phyString = useCoded ? 'leCodedS8' : 'standard1M';
+    final ackHoldMs = useCoded ? 1300 : 900;
 
     _heartbeatTimer?.cancel();
     final sessionId = ++_broadcastSessionId;
@@ -558,13 +1031,12 @@ class RealBleService {
     _isBroadcasting = true;
     _broadcastStartTime = DateTime.now();
 
-    // Broadcast ACK for 3200ms to guarantee sender catches the ACK without locking up the radio
     await _methodChannel.invokeMethod<bool>('startAdvertising', {
       'payload': frame,
       'phyMode': phyString,
     });
 
-    Future.delayed(const Duration(milliseconds: 3200), () async {
+    Future.delayed(Duration(milliseconds: ackHoldMs), () async {
       if (_broadcastSessionId == sessionId && !_isEmergencySosBroadcasting) {
         await stopBroadcasting();
       }
@@ -616,7 +1088,7 @@ class RealBleService {
     packet.setUint8(1, 0x51); // 'Q'
     packet.setUint8(2, 0x53); // 'S' = Dedicated Emergency SOS Frame with Note (up to 48 bytes)
     packet.setUint8(3, mode.index);
-    packet.setUint8(4, 5);    // TTL = 5
+    packet.setUint8(4, defaultMeshTtl); // TTL = 8 (up to 7 relay hops)
     packet.setUint16(5, msgId, Endian.big);
     packet.setUint16(7, myHash, Endian.big);
     packet.setUint16(9, recipientHash, Endian.big);
@@ -629,7 +1101,8 @@ class RealBleService {
     }
 
     final binaryPacket = packet.buffer.asUint8List();
-    final phyString = (phy == BlePhyMode.leCodedS8 || phy == BlePhyMode.leCodedS2) ? 'leCodedS8' : 'standard1M';
+    final useCoded = (phy == BlePhyMode.leCodedS8 || phy == BlePhyMode.leCodedS2) && isCodedPhyReady;
+    final phyString = useCoded ? 'leCodedS8' : 'standard1M';
 
     _heartbeatTimer?.cancel();
     _isEmergencySosBroadcasting = true;
@@ -641,8 +1114,9 @@ class RealBleService {
   }
 
   void _startEmergencyPulseLoop(Uint8List packet, String phyString) async {
+    final advMs = (phyString == 'leCodedS8') ? 1200 : 800;
     while (_isEmergencySosBroadcasting) {
-      // 1. Broadcast the Emergency SOS frame (GPS + Note) for 800ms
+      // 1. Broadcast the Emergency SOS frame (GPS + Note)
       _activeBroadcastingBytes = packet;
       try {
         await _methodChannel.invokeMethod<bool>('startAdvertising', {
@@ -651,7 +1125,7 @@ class RealBleService {
         });
       } catch (_) {}
 
-      await Future.delayed(const Duration(milliseconds: 800));
+      await Future.delayed(Duration(milliseconds: advMs));
       if (!_isEmergencySosBroadcasting) break;
 
       // 2. Pause advertising for 1200ms so our own radio can scan & hear nearby devices and delivery ACKs
@@ -921,14 +1395,26 @@ class RealBleService {
               ? DateTime.fromMillisecondsSinceEpoch(lastSeenMillis)
               : (existing?.lastSeen ?? DateTime.now());
 
+          final isTwoWay = (item['isTwoWayVerified'] as bool?) ?? false;
+          final twoWayMillis = (item['lastTwoWayVerifiedTime'] as num?)?.toInt();
+          final twoWayTime = twoWayMillis != null ? DateTime.fromMillisecondsSinceEpoch(twoWayMillis) : null;
+          final isCoded = (item['isCodedPhy'] as bool?) ?? false;
+          final codedMillis = (item['lastCodedSeen'] as num?)?.toInt();
+          final codedTime = codedMillis != null && codedMillis > 0
+              ? DateTime.fromMillisecondsSinceEpoch(codedMillis)
+              : null;
+
           if (existing == null || newLastSeen.isAfter(existing.lastSeen)) {
             _discoveredPeers[senderKey] = RealPeerNode(
               senderHash: senderHash,
               deviceAddress: deviceAddress,
               lastRssi: lastRssi,
               lastSeen: newLastSeen,
-              phyMode: BlePhyMode.standard1M,
+              phyMode: isCoded ? BlePhyMode.leCodedS8 : BlePhyMode.standard1M,
               packetCount: packetCount,
+              isTwoWayVerified: isTwoWay,
+              lastTwoWayVerifiedTime: twoWayTime,
+              lastCodedSeen: codedTime,
             );
           }
         }
@@ -953,10 +1439,14 @@ class RealBleService {
             final payloadBytes = Uint8List.fromList(base64Decode(payloadBase64));
             final rssi = (item['rssi'] as num?)?.toInt() ?? -50;
             final deviceAddress = (item['deviceAddress'] as String?) ?? 'UNKNOWN';
+            final primaryPhy = (item['primaryPhy'] as num?)?.toInt() ?? 1;
+            final secondaryPhy = (item['secondaryPhy'] as num?)?.toInt() ?? 0;
             _onNativePacketReceived({
               'payload': payloadBytes,
               'rssi': rssi,
               'deviceAddress': deviceAddress,
+              'primaryPhy': primaryPhy,
+              'secondaryPhy': secondaryPhy,
             }, isReplay: true);
           } catch (_) {}
         }
@@ -974,6 +1464,7 @@ class RealBleService {
       final rssi = (rawEvent['rssi'] as num?)?.toInt() ?? -70;
       final deviceAddress = rawEvent['deviceAddress'] as String? ?? 'UNKNOWN';
       final primaryPhy = (rawEvent['primaryPhy'] as num?)?.toInt() ?? 1;
+      final secondaryPhy = (rawEvent['secondaryPhy'] as num?)?.toInt() ?? 0;
 
       if (payloadBytes == null || payloadBytes.length < 8) return;
 
@@ -1024,7 +1515,7 @@ class RealBleService {
         }
       }
 
-      final parsed = _deserializePacket(payloadBytes, rssi, deviceAddress, primaryPhy);
+      final parsed = _deserializePacket(payloadBytes, rssi, deviceAddress, primaryPhy, secondaryPhy);
       if (parsed == null) return;
 
       final myPubKey = ContactVault.myKeyPair['publicKey'];
@@ -1033,23 +1524,54 @@ class RealBleService {
         return; // Drop our own packet!
       }
 
-      // Update Live Nearby Peers Radar
-      final senderKey = parsed.senderHash.toString();
-      _discoveredPeers[senderKey] = RealPeerNode(
-        senderHash: parsed.senderHash,
-        deviceAddress: deviceAddress, // Update silently behind the scenes
-        lastRssi: rssi,
-        lastSeen: DateTime.now(),
-        phyMode: parsed.phyMode,
-        lat: (parsed.lat != 0.0) ? parsed.lat : _discoveredPeers[senderKey]?.lat,
-        lng: (parsed.lng != 0.0) ? parsed.lng : _discoveredPeers[senderKey]?.lng,
-        packetCount: (_discoveredPeers[senderKey]?.packetCount ?? 0) + 1,
-      );
-      _peerStreamController.add(_discoveredPeers.values.toList());
-      _persistDiscoveredPeers();
+      // Update Live Nearby Peers Radar STRICTLY for direct 0-hop neighbors
+      // (relayed packets carry the relay mule's RSSI & MAC, not the origin sender's!)
+      if (parsed.hopCount == 0) {
+        final senderKey = parsed.senderHash.toString();
+        final existingPeer = _discoveredPeers[senderKey];
+        bool isTwoWay = existingPeer?.isTwoWayReady ?? false;
+        DateTime? twoWayTime = existingPeer?.lastTwoWayVerifiedTime;
 
-      // Silently consume presence heartbeats without adding to chat or firing alarms
-      if (parsed.decryptedPayload == '__HEARTBEAT__') {
+        // 2-Way verification confirmed if:
+        // 1. Heartbeat carries our hash as echoed recipient (parsed.recipientHash == myHash)
+        // 2. Direct message or ACK addressed to us (parsed.recipientHash == myHash)
+        if (myHash != 0 && parsed.recipientHash == myHash) {
+          isTwoWay = true;
+          twoWayTime = DateTime.now();
+        }
+
+        final now = DateTime.now();
+        final receivedCoded = parsed.phyMode == BlePhyMode.leCodedS8;
+        final prevCodedSeen = existingPeer?.lastCodedSeen;
+        final effectiveCodedSeen = receivedCoded
+            ? now
+            : ((prevCodedSeen != null && now.difference(prevCodedSeen).inSeconds <= 45) ? prevCodedSeen : null);
+        final effectivePhy = effectiveCodedSeen != null ? BlePhyMode.leCodedS8 : parsed.phyMode;
+
+        _discoveredPeers[senderKey] = RealPeerNode(
+          senderHash: parsed.senderHash,
+          deviceAddress: deviceAddress, // Update silently behind the scenes
+          lastRssi: rssi,
+          lastSeen: now,
+          phyMode: effectivePhy,
+          lat: (parsed.lat != 0.0) ? parsed.lat : _discoveredPeers[senderKey]?.lat,
+          lng: (parsed.lng != 0.0) ? parsed.lng : _discoveredPeers[senderKey]?.lng,
+          packetCount: (_discoveredPeers[senderKey]?.packetCount ?? 0) + 1,
+          isTwoWayVerified: isTwoWay,
+          lastTwoWayVerifiedTime: twoWayTime,
+          lastCodedSeen: effectiveCodedSeen,
+        );
+        _peerStreamController.add(_discoveredPeers.values.toList());
+        _persistDiscoveredPeers();
+      }
+
+      // Silently consume presence heartbeats & key handshakes without adding to chat or firing alarms
+      if (parsed.decryptedPayload == '__HEARTBEAT__' || parsed.decryptedPayload == '__KEY_SYNC__') {
+        return;
+      }
+
+      // Never replay stale Wi-Fi Direct hotspot handshakes from background storage
+      if (isReplay && parsed.decryptedPayload.startsWith('WFD|')) {
         return;
       }
 
@@ -1081,10 +1603,14 @@ class RealBleService {
           msgId = int.tryParse(parts[1]);
         }
         if (msgId != null && parsed.senderHash != 0) {
+          final ackPhy = (parsed.phyMode == BlePhyMode.leCodedS8 && isCodedPhyReady)
+              ? BlePhyMode.leCodedS8
+              : activePhyMode;
           sendDeliveryAck(
             targetRecipientHash: parsed.senderHash,
             msgId: msgId,
-            phy: activePhyMode,
+            forwardHops: parsed.hopCount,
+            phy: ackPhy,
           );
         }
       }
@@ -1182,8 +1708,19 @@ class RealBleService {
   }
 
   /// Binary Packet Deserializer
-  RealBlePacket? _deserializePacket(Uint8List bytes, int rssi, String deviceAddress, int primaryPhy) {
+  RealBlePacket? _deserializePacket(
+    Uint8List bytes,
+    int rssi,
+    String deviceAddress,
+    int primaryPhy, [
+    int secondaryPhy = 0,
+  ]) {
     if (bytes.length < 8) return null;
+
+    // BluetoothDevice.PHY_LE_CODED == 3 in Android BLE HCI specification
+    final detectedPhy = (primaryPhy == 3 || secondaryPhy == 3)
+        ? BlePhyMode.leCodedS8
+        : BlePhyMode.standard1M;
 
     final view = ByteData.sublistView(bytes);
     final magic0 = view.getUint8(0);
@@ -1196,7 +1733,11 @@ class RealBleService {
     // 0. Format 0x41: Dedicated Binary Delivery ACK Packet (10 bytes)
     if (formatByte == 0x41) {
       if (bytes.length < 10) return null;
-      final ttl = view.getUint8(3);
+      final rawByte3 = view.getUint8(3);
+      final ttl = rawByte3 & 0x0F;
+      final forwardHops = (rawByte3 >> 4) & 0x0F;
+      final returnHops = (ttl > 0 && ttl <= defaultMeshTtl) ? (defaultMeshTtl - ttl) : 0;
+      final verifiedHops = max(forwardHops, returnHops);
       final msgId = view.getUint16(4, Endian.big);
       final ackSenderHash = view.getUint16(6, Endian.big);
       final targetRecipientHash = view.getUint16(8, Endian.big);
@@ -1213,7 +1754,7 @@ class RealBleService {
       return RealBlePacket(
         packetId: ackPacketId,
         mode: MessageMode.privateE2ee,
-        phyMode: BlePhyMode.standard1M,
+        phyMode: detectedPhy,
         lat: 0.0,
         lng: 0.0,
         altitude: 0.0,
@@ -1225,14 +1766,60 @@ class RealBleService {
         rssi: rssi,
         receivedTime: DateTime.now(),
         deviceAddress: deviceAddress,
+        hopCount: verifiedHops,
       );
     }
 
-    // 0b. Format 0x48: Periodic Presence Heartbeat Beacon (8 bytes)
+    // 0a. Format 0x4B: Silent 17-Byte Public-Key Exchange Handshake
+    if (formatByte == 0x4B) {
+      if (bytes.length < 17) return null;
+      final subType = view.getUint8(3);
+      final ttl = view.getUint8(4);
+      final senderHash = view.getUint16(5, Endian.big);
+      final targetHash = view.getUint16(7, Endian.big);
+      final myPubKey = ContactVault.myKeyPair['publicKey'];
+      final myHash = myPubKey != null ? (consistentHash(myPubKey) & 0xFFFF) : 0;
+      if (senderHash == 0 || senderHash == myHash) return null;
+
+      final keyHex = bytesToHex(bytes.sublist(9, 17)).toUpperCase();
+      final fullPeerKey = 'PUB_KEY_$keyHex';
+      final isAddressedToMe = (myHash != 0 && (targetHash == myHash || targetHash == 0));
+
+      // Verify hash binding & persist/upgrade contact key
+      _onPeerRealKeyDiscovered(
+        senderHash,
+        fullPeerKey,
+        shouldReply: isAddressedToMe && subType == 1,
+      );
+
+      if (!isAddressedToMe) return null;
+
+      return RealBlePacket(
+        packetId: 'PKT_KEY_${senderHash}_$subType',
+        mode: MessageMode.privateE2ee,
+        phyMode: detectedPhy,
+        lat: 0.0,
+        lng: 0.0,
+        altitude: 0.0,
+        ttl: ttl,
+        senderHash: senderHash,
+        recipientHash: targetHash,
+        rawPayload: '__KEY_SYNC__',
+        decryptedPayload: '__KEY_SYNC__',
+        rssi: rssi,
+        receivedTime: DateTime.now(),
+        deviceAddress: deviceAddress,
+        hopCount: (ttl > 0 && ttl <= defaultMeshTtl) ? (defaultMeshTtl - ttl) : 0,
+        senderPubKey: fullPeerKey,
+      );
+    }
+
+    // 0b. Format 0x48: Periodic Presence Heartbeat Beacon (8-10 bytes)
     if (formatByte == 0x48) {
       if (bytes.length < 8) return null;
       final senderHash = view.getUint16(4, Endian.big);
       final seqNum = view.getUint16(6, Endian.big);
+      final echoedHash = (bytes.length >= 10) ? view.getUint16(8, Endian.big) : 0;
 
       final myPubKey = ContactVault.myKeyPair['publicKey'];
       final myHash = myPubKey != null ? (consistentHash(myPubKey) & 0xFFFF) : 0;
@@ -1241,13 +1828,13 @@ class RealBleService {
       return RealBlePacket(
         packetId: 'PKT_HB_${senderHash}_$seqNum',
         mode: MessageMode.privateE2ee,
-        phyMode: BlePhyMode.standard1M,
+        phyMode: detectedPhy,
         lat: 0.0,
         lng: 0.0,
         altitude: 0.0,
         ttl: 1,
         senderHash: senderHash,
-        recipientHash: 0,
+        recipientHash: echoedHash,
         rawPayload: '__HEARTBEAT__',
         decryptedPayload: '__HEARTBEAT__',
         rssi: rssi,
@@ -1292,11 +1879,12 @@ class RealBleService {
       final locStr = "${lat.toStringAsFixed(5)}, ${lng.toStringAsFixed(5)}";
       final payloadText = noteStr.isNotEmpty ? "$noteStr\n$locStr" : locStr;
       final packetId = 'PKT_SOS_${msgId}_$senderHash';
+      final sosHops = (ttl > 0 && ttl <= defaultMeshTtl) ? (defaultMeshTtl - ttl) : 0;
 
       return RealBlePacket(
         packetId: packetId,
         mode: mode,
-        phyMode: BlePhyMode.standard1M,
+        phyMode: detectedPhy,
         lat: lat,
         lng: lng,
         altitude: alt,
@@ -1308,13 +1896,14 @@ class RealBleService {
         rssi: rssi,
         receivedTime: DateTime.now(),
         deviceAddress: deviceAddress,
+        hopCount: sosHops,
       );
     }
 
     // 1. Format 0x4D: Compact Single-Frame Mesh Chat Packet (<= 24 bytes)
     if (formatByte == 0x4D) {
       if (bytes.length < 12) return null;
-      final modeIndex = view.getUint8(3).clamp(0, MessageMode.values.length - 1);
+      final modeIndex = (view.getUint8(3) & 0x0F).clamp(0, MessageMode.values.length - 1);
       final mode = MessageMode.values[modeIndex];
       final msgId = view.getUint16(4, Endian.big);
       final ttl = view.getUint8(6);
@@ -1339,43 +1928,58 @@ class RealBleService {
       final safeLen = payloadLen.clamp(0, bytes.length - 12);
       final rawData = bytes.sublist(12, 12 + safeLen);
 
+      final packetId = 'PKT_${msgId}_$senderHash';
       String decryptedText = '';
-      String? discoveredSenderPubKey;
+      String? discoveredSenderPubKey = resolveRealPeerPubKey(senderHash);
 
       if (mode == MessageMode.privateE2ee && myPubKey != null) {
-        String? senderPubKey;
-        for (final c in ContactVault.contacts) {
-          if (ContactVault.matchesSender(c, senderHash)) {
-            senderPubKey = c.publicKey;
-            break;
-          }
-        }
-
-        if (senderPubKey != null) {
-          try {
-            final decryptedBytes = CryptoEngine.decryptBytes(
-              cipherBytes: rawData,
-              recipientPubKey: myPubKey,
-              senderPubKey: senderPubKey,
-            );
-            decryptedText = utf8.decode(decryptedBytes, allowMalformed: true);
-          } catch (_) {
-            decryptedText = utf8.decode(rawData, allowMalformed: true);
+        final isSavedContact = ContactVault.contacts.any((c) => ContactVault.matchesSender(c, senderHash));
+        if (!isSavedContact) {
+          // Keep unsaved unknown peer's message in encrypted format until added to contacts,
+          // while stashing ciphertext and silently discovering their real key in the background.
+          _stashPendingCiphertext(packetId, senderHash, rawData);
+          decryptedText = utf8.decode(rawData, allowMalformed: true);
+          if (discoveredSenderPubKey == null) {
+            Future.delayed(const Duration(milliseconds: 950), () {
+              requestPeerPublicKeyIfNeeded(senderHash);
+            });
           }
         } else {
-          decryptedText = utf8.decode(rawData, allowMalformed: true);
+          final myHash = consistentHash(myPubKey) & 0xFFFF;
+          final clean = _tryDecryptWithAllCandidates(
+            cipherBytes: rawData,
+            myPubKey: myPubKey,
+            myHash: myHash,
+            senderHash: senderHash,
+            senderRealKey: discoveredSenderPubKey,
+          );
+          if (clean != null) {
+            decryptedText = clean;
+            if (discoveredSenderPubKey == null) {
+              Future.delayed(const Duration(milliseconds: 950), () {
+                requestPeerPublicKeyIfNeeded(senderHash);
+              });
+            }
+          } else {
+            _stashPendingCiphertext(packetId, senderHash, rawData);
+            decryptedText = utf8.decode(rawData, allowMalformed: true);
+            Future.delayed(const Duration(milliseconds: 950), () {
+              requestPeerPublicKeyIfNeeded(senderHash);
+            });
+          }
         }
       } else {
         decryptedText = utf8.decode(rawData, allowMalformed: true);
       }
 
-      final packetId = decryptedText.startsWith('SOS|')
+      final finalPacketId = decryptedText.startsWith('SOS|')
           ? 'PKT_SOS_${msgId}_$senderHash'
-          : 'PKT_${msgId}_$senderHash';
+          : packetId;
+      final chatHops = (ttl > 0 && ttl <= defaultMeshTtl) ? (defaultMeshTtl - ttl) : 0;
       return RealBlePacket(
-        packetId: packetId,
+        packetId: finalPacketId,
         mode: mode,
-        phyMode: BlePhyMode.standard1M,
+        phyMode: detectedPhy,
         lat: 0.0,
         lng: 0.0,
         altitude: 0.0,
@@ -1387,6 +1991,7 @@ class RealBleService {
         rssi: rssi,
         receivedTime: DateTime.now(),
         deviceAddress: deviceAddress,
+        hopCount: chatHops,
         senderPubKey: discoveredSenderPubKey,
       );
     }
@@ -1394,7 +1999,10 @@ class RealBleService {
     // 2. Format 0xFE: Fragmented Mesh Message
     if (formatByte == 0xFE) {
       if (bytes.length < 12) return null;
-      final modeIndex = view.getUint8(3).clamp(0, MessageMode.values.length - 1);
+      final rawByte3 = view.getUint8(3);
+      final modeIndex = (rawByte3 & 0x0F).clamp(0, MessageMode.values.length - 1);
+      final rawTtl = (rawByte3 >> 4) & 0x0F;
+      final chunkTtl = rawTtl > 0 ? rawTtl : defaultMeshTtl;
       final mode = MessageMode.values[modeIndex];
       final msgId = view.getUint16(4, Endian.big);
       final total = view.getUint8(6);
@@ -1418,6 +2026,11 @@ class RealBleService {
       _fragmentBuffers.putIfAbsent(msgId, () => {});
       final bufferMap = _fragmentBuffers[msgId]!;
       bufferMap[index] = chunkBytes;
+      final prevMinTtl = _fragmentMinTtl[msgId];
+      _fragmentMinTtl[msgId] = (prevMinTtl == null) ? chunkTtl : min(prevMinTtl, chunkTtl);
+      if (detectedPhy == BlePhyMode.leCodedS8) {
+        _fragmentCodedPhy[msgId] = true;
+      }
 
       if (bufferMap.length == total) {
         final allBytes = <int>[];
@@ -1426,32 +2039,49 @@ class RealBleService {
           if (part != null) allBytes.addAll(part);
         }
         _fragmentBuffers.remove(msgId);
+        final finalTtl = _fragmentMinTtl.remove(msgId) ?? chunkTtl;
+        final fragCoded = _fragmentCodedPhy.remove(msgId) == true;
+        final fragPhy = fragCoded ? BlePhyMode.leCodedS8 : detectedPhy;
+        final fragHops = (finalTtl > 0 && finalTtl <= defaultMeshTtl) ? (defaultMeshTtl - finalTtl) : 0;
 
+        final basePacketId = 'PKT_${msgId}_$senderHash';
         String decryptedText = '';
-        String? discoveredSenderPubKey;
+        String? discoveredSenderPubKey = resolveRealPeerPubKey(senderHash);
 
         if (mode == MessageMode.privateE2ee && myPubKey != null) {
-          String? senderPubKey;
-          for (final c in ContactVault.contacts) {
-            if (ContactVault.matchesSender(c, senderHash)) {
-              senderPubKey = c.publicKey;
-              break;
-            }
-          }
-
-          if (senderPubKey != null) {
-            try {
-              final decryptedBytes = CryptoEngine.decryptBytes(
-                cipherBytes: Uint8List.fromList(allBytes),
-                recipientPubKey: myPubKey,
-                senderPubKey: senderPubKey,
-              );
-              decryptedText = utf8.decode(decryptedBytes, allowMalformed: true);
-            } catch (_) {
-              decryptedText = utf8.decode(allBytes, allowMalformed: true);
+          final cipherData = Uint8List.fromList(allBytes);
+          final isSavedContact = ContactVault.contacts.any((c) => ContactVault.matchesSender(c, senderHash));
+          if (!isSavedContact) {
+            _stashPendingCiphertext(basePacketId, senderHash, cipherData);
+            decryptedText = utf8.decode(allBytes, allowMalformed: true);
+            if (discoveredSenderPubKey == null) {
+              Future.delayed(const Duration(milliseconds: 950), () {
+                requestPeerPublicKeyIfNeeded(senderHash);
+              });
             }
           } else {
-            decryptedText = utf8.decode(allBytes, allowMalformed: true);
+            final myHash = consistentHash(myPubKey) & 0xFFFF;
+            final clean = _tryDecryptWithAllCandidates(
+              cipherBytes: cipherData,
+              myPubKey: myPubKey,
+              myHash: myHash,
+              senderHash: senderHash,
+              senderRealKey: discoveredSenderPubKey,
+            );
+            if (clean != null) {
+              decryptedText = clean;
+              if (discoveredSenderPubKey == null) {
+                Future.delayed(const Duration(milliseconds: 950), () {
+                  requestPeerPublicKeyIfNeeded(senderHash);
+                });
+              }
+            } else {
+              _stashPendingCiphertext(basePacketId, senderHash, cipherData);
+              decryptedText = utf8.decode(allBytes, allowMalformed: true);
+              Future.delayed(const Duration(milliseconds: 950), () {
+                requestPeerPublicKeyIfNeeded(senderHash);
+              });
+            }
           }
         } else {
           decryptedText = utf8.decode(allBytes, allowMalformed: true);
@@ -1459,15 +2089,15 @@ class RealBleService {
 
         final packetId = decryptedText.startsWith('SOS|')
             ? 'PKT_SOS_${msgId}_$senderHash'
-            : 'PKT_${msgId}_$senderHash';
+            : basePacketId;
         return RealBlePacket(
           packetId: packetId,
           mode: mode,
-          phyMode: BlePhyMode.standard1M,
+          phyMode: fragPhy,
           lat: 0.0,
           lng: 0.0,
           altitude: 0.0,
-          ttl: 3,
+          ttl: finalTtl,
           senderHash: senderHash,
           recipientHash: recipientHash,
           rawPayload: decryptedText,
@@ -1475,6 +2105,7 @@ class RealBleService {
           rssi: rssi,
           receivedTime: DateTime.now(),
           deviceAddress: deviceAddress,
+          hopCount: fragHops,
           senderPubKey: discoveredSenderPubKey,
         );
       }
@@ -1491,7 +2122,9 @@ class RealBleService {
     final mode = MessageMode.values[modeIndex];
 
     final phyIndex = view.getUint8(3).clamp(0, BlePhyMode.values.length - 1);
-    final phyMode = (primaryPhy == 3) ? BlePhyMode.leCodedS8 : BlePhyMode.values[phyIndex];
+    final phyMode = (primaryPhy == 3 || secondaryPhy == 3)
+        ? BlePhyMode.leCodedS8
+        : BlePhyMode.values[phyIndex];
 
     double lat = 0, lng = 0, alt = 0;
     int ttl, packetHash, senderHash, recipientHash, payloadLen;

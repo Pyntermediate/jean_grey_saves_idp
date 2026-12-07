@@ -49,7 +49,7 @@ class _RealEmergencyScreenState extends State<RealEmergencyScreen> with Automati
 
   Future<void> _initHardware() async {
     await _ble.init();
-    if (_ble.hardwareCapabilities['isLeCodedPhySupported'] != true) {
+    if (!_ble.isCodedPhyReady) {
       _selectedPhy = BlePhyMode.standard1M;
     }
     _acquireGpsLock();
@@ -92,7 +92,9 @@ class _RealEmergencyScreenState extends State<RealEmergencyScreen> with Automati
           ),
           FilledButton(
             onPressed: () => Navigator.pop(context, true),
-            style: FilledButton.styleFrom(backgroundColor: ThemeManager.accentRed),
+            style: FilledButton.styleFrom(
+              backgroundColor: ThemeManager.mutedRed(Theme.of(context).brightness == Brightness.dark),
+            ),
             child: const Text('Broadcast'),
           ),
         ],
@@ -163,6 +165,7 @@ class _RealEmergencyScreenState extends State<RealEmergencyScreen> with Automati
             'isSos': true,
             'transferSpeed': null,
             'isDelivered': false,
+            'isLongRange': _selectedPhy == BlePhyMode.leCodedS8 && _ble.isCodedPhyReady,
           };
           
           existingJson.add(jsonEncode(msgJson));
@@ -175,7 +178,9 @@ class _RealEmergencyScreenState extends State<RealEmergencyScreen> with Automati
 
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            backgroundColor: success ? ThemeManager.accentRed : ThemeManager.accentSlate,
+            backgroundColor: success
+                ? ThemeManager.mutedRed(Theme.of(context).brightness == Brightness.dark)
+                : ThemeManager.accentSlate,
             behavior: SnackBarBehavior.floating,
             shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
             content: Row(
@@ -204,7 +209,7 @@ class _RealEmergencyScreenState extends State<RealEmergencyScreen> with Automati
     super.build(context);
     final theme = Theme.of(context);
     final isDark = theme.brightness == Brightness.dark;
-    final isLeCodedSupported = _ble.hardwareCapabilities['isLeCodedPhySupported'] == true;
+    final isLeCodedSupported = _ble.isCodedPhyReady;
 
     return Scaffold(
       backgroundColor: Colors.transparent,
@@ -212,7 +217,7 @@ class _RealEmergencyScreenState extends State<RealEmergencyScreen> with Automati
         child: Column(
           children: [
             Container(
-              height: 48,
+              height: 50,
               padding: const EdgeInsets.symmetric(horizontal: 18),
               alignment: Alignment.centerLeft,
               child: Row(
@@ -221,9 +226,10 @@ class _RealEmergencyScreenState extends State<RealEmergencyScreen> with Automati
                 children: [
                   Text(
                     'Emergency SOS',
-                    style: GoogleFonts.outfit(
-                      fontSize: 22,
-                      fontWeight: FontWeight.bold,
+                    style: ThemeManager.displayHeadingStyle(
+                      fontSize: 24,
+                      fontWeight: FontWeight.w700,
+                      letterSpacing: 0.45,
                       color: theme.colorScheme.onSurface,
                     ),
                   ),
@@ -231,27 +237,27 @@ class _RealEmergencyScreenState extends State<RealEmergencyScreen> with Automati
                     Container(
                       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
                       decoration: BoxDecoration(
-                        color: ThemeManager.accentRed.withValues(alpha: 0.12),
+                        color: ThemeManager.mutedRed(isDark).withValues(alpha: 0.12),
                         borderRadius: BorderRadius.circular(12),
                         border: Border.all(
-                          color: ThemeManager.accentRed.withValues(alpha: 0.35),
+                          color: ThemeManager.mutedRed(isDark).withValues(alpha: 0.35),
                         ),
                       ),
-                      child: const Row(
+                      child: Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
                           Icon(
                             Icons.sensors,
                             size: 13,
-                            color: ThemeManager.accentRed,
+                            color: ThemeManager.mutedRed(isDark),
                           ),
-                          SizedBox(width: 5),
+                          const SizedBox(width: 5),
                           Text(
                             'SENDING SIGNAL',
                             style: TextStyle(
                               fontSize: 10,
                               fontWeight: FontWeight.bold,
-                              color: ThemeManager.accentRed,
+                              color: ThemeManager.mutedRed(isDark),
                             ),
                           ),
                         ],
@@ -367,7 +373,9 @@ class _RealEmergencyScreenState extends State<RealEmergencyScreen> with Automati
                           Icon(
                             isSelected ? Icons.radio_button_checked : Icons.radio_button_off,
                             size: 18,
-                            color: isSelected ? (isDark ? ThemeManager.accentCyan : ThemeManager.accentBlue) : (isDark ? ThemeManager.darkTextMuted : ThemeManager.lightTextMuted),
+                            color: isSelected
+                                ? (isDark ? ThemeManager.darkAccent() : ThemeManager.accentBlue)
+                                : (isDark ? ThemeManager.darkTextMuted : ThemeManager.lightTextMuted),
                           ),
                           const SizedBox(width: 10),
                           Expanded(
@@ -439,7 +447,9 @@ class _RealEmergencyScreenState extends State<RealEmergencyScreen> with Automati
                   children: [
                     Icon(
                       _currentLat != null ? Icons.location_on : Icons.location_off_outlined,
-                      color: _currentLat != null ? ThemeManager.accentGreen : ThemeManager.accentAmber,
+                      color: _currentLat != null
+                          ? (isDark ? ThemeManager.darkAccent() : ThemeManager.accentBlue)
+                          : ThemeManager.accentAmber,
                       size: 20,
                     ),
                     const SizedBox(width: 10),
@@ -466,7 +476,7 @@ class _RealEmergencyScreenState extends State<RealEmergencyScreen> with Automati
                       )
                     else
                       IconButton(
-                        icon: Icon(_currentLat != null ? Icons.refresh : Icons.gps_fixed, size: 18, color: isDark ? ThemeManager.accentCyan : ThemeManager.accentBlue),
+                        icon: Icon(_currentLat != null ? Icons.refresh : Icons.gps_fixed, size: 18, color: isDark ? ThemeManager.darkAccent() : ThemeManager.accentBlue),
                         padding: EdgeInsets.zero,
                         constraints: const BoxConstraints(),
                         tooltip: 'Refresh Location',
@@ -475,7 +485,7 @@ class _RealEmergencyScreenState extends State<RealEmergencyScreen> with Automati
                     if (_currentLat != null) ...[
                       const SizedBox(width: 8),
                       IconButton(
-                        icon: Icon(Icons.copy, size: 18, color: isDark ? ThemeManager.accentCyan : ThemeManager.accentBlue),
+                        icon: Icon(Icons.copy, size: 18, color: isDark ? ThemeManager.darkAccent() : ThemeManager.accentBlue),
                         padding: EdgeInsets.zero,
                         constraints: const BoxConstraints(),
                         tooltip: 'Copy Coordinates',
@@ -494,7 +504,7 @@ class _RealEmergencyScreenState extends State<RealEmergencyScreen> with Automati
               const SizedBox(height: 18),
 
               // ── Distress Message Note ──────────────────────────
-              _buildSectionTitle('Note (Max 27 characters)'),
+              _buildSectionTitle('Note'),
               const SizedBox(height: 6),
               NeuContainer(
                 padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
@@ -538,27 +548,27 @@ class _RealEmergencyScreenState extends State<RealEmergencyScreen> with Automati
                   padding: const EdgeInsets.symmetric(vertical: 16),
                   decoration: BoxDecoration(
                     color: Colors.transparent,
-                    border: Border.all(color: ThemeManager.accentRed, width: 2.0),
+                    border: Border.all(color: ThemeManager.mutedRed(isDark), width: 2.0),
                     borderRadius: BorderRadius.circular(14),
                   ),
                   child: Row(
                     mainAxisAlignment: MainAxisAlignment.center,
                     children: [
                       if (_isStartingBroadcast)
-                        const Stack(
+                        Stack(
                           alignment: Alignment.center,
                           children: [
                             SizedBox(
                               width: 22, height: 22,
-                              child: CircularProgressIndicator(strokeWidth: 2, color: ThemeManager.accentRed),
+                              child: CircularProgressIndicator(strokeWidth: 2, color: ThemeManager.mutedRed(isDark)),
                             ),
-                            Icon(Icons.close_rounded, color: ThemeManager.accentRed, size: 14),
+                            Icon(Icons.close_rounded, color: ThemeManager.mutedRed(isDark), size: 14),
                           ],
                         )
                       else
                         Icon(
                           _ble.isEmergencySosBroadcasting ? Icons.stop_circle_outlined : Icons.warning_amber_rounded,
-                          color: ThemeManager.accentRed,
+                          color: ThemeManager.mutedRed(isDark),
                           size: 22,
                         ),
                       const SizedBox(width: 8),
@@ -569,7 +579,7 @@ class _RealEmergencyScreenState extends State<RealEmergencyScreen> with Automati
                         style: GoogleFonts.outfit(
                           fontSize: 15,
                           fontWeight: FontWeight.bold,
-                          color: ThemeManager.accentRed,
+                          color: ThemeManager.mutedRed(isDark),
                           letterSpacing: 0.5,
                         ),
                       ),
